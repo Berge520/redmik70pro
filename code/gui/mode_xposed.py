@@ -9,9 +9,25 @@ import core
 import main as ui
 from mode_xposed_scope import XposedScopeMixin
 
-ORIG_CONF = '/data/data/de.robv.android.xposed.installer/conf'
-ORIG_LIST = ORIG_CONF + '/modules.list'
-ORIG_DISABLED = ORIG_CONF + '/disabled'
+ORIG_LIST = core.XP_ORIG_LIST
+ORIG_DISABLED = core.XP_ORIG_DISABLED
+
+
+def _drop_token(runner, path, token):
+    """把某标识从清单文件中删除（逐行固定匹配），返回是否成功。
+
+    grep 退出码：0=至少删掉一行，1=没有任何行匹配（例如模块是文件里唯一
+    一项时，过滤后文件为空），2=出错。0/1 都是正常结果，故用
+    `[ $? -le 1 ]` 收口，避免「禁用最后一个模块」被误报为失败。
+    """
+    tmp = path + '.tmp'
+    res = runner.su('grep -vxF %s %s > %s; [ $? -le 1 ]' % (
+        shlex.quote(token), shlex.quote(path), shlex.quote(tmp)),
+        quiet=True, timeout=20)
+    if not res.ok:
+        return False
+    return runner.su('mv %s %s' % (shlex.quote(tmp), shlex.quote(path)),
+                     quiet=True, timeout=20).ok
 
 TYPE_LABEL = {
     core.XP_VECTOR: 'Vector',
@@ -87,7 +103,8 @@ class XposedFrame(XposedScopeMixin, tk.Frame):
         self._enable_ops(False)
 
     def on_device_change(self, st):
-        if st.adb:
+        if st.adb and not self.app.busy:
+            # 有任务在跑时不自动检测，避免 run_task 拒绝后弹窗打断当前流程。
             self.detect()
 
     def _on_select(self, _event):
@@ -181,18 +198,13 @@ class XposedFrame(XposedScopeMixin, tk.Frame):
                 if not rows:
                     app.log_out('（CLI 未返回模块，或输出格式与预期不同）')
             else:
-                res = r.su('cat ' + ORIG_LIST, quiet=True, timeout=20)
-                for line in res.lines:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    # modules.list 每行一个标识，同样只取首列校验。
-                    token = line.split()[0]
-                    if not core.valid_xposed_id(token):
-                        app.log_out('（忽略不合法标识：%s）' % line)
-                        continue
-                    rows.append((token, '启用'))
-                    app.log_out('  [启用] %s' % token)
+                # 原始 Xposed：modules.list 记录已启用模块，disabled 记录被停用的模块。
+                # 两者都要读，否则已停用的模块会被误显示为「启用」。
+                enabled, disabled = core.xposed_original_lists(r)
+                for token in sorted(enabled | disabled):
+                    state = '禁用' if token in disabled else '启用'
+                    rows.append((token, state))
+                    app.log_out('  [%s] %s' % (state, token))
                 if not rows:
                     app.log_out('（模块列表为空或文件不存在）')
             return rows
@@ -360,40 +372,41 @@ class XposedFrame(XposedScopeMixin, tk.Frame):
                 app.log_out('[错误] %s失败，请确认模块标识正确且 CLI 支持该操作。' % action)
                 return False
 
-            # 原始 Xposed：通过 modules.list / disabled 文件管理
+            # 原始 Xposed：通过 modules.list / disabled 两个清单协同维护。
             # 注意：模块标识含 '.'（如 com.example），用 grep 正则会被当作
             # 通配符匹配到不该匹配的行，故一律用 -F 按固定字符串、-x 整行匹配。
+            enabled, disabled = core.xposed_original_lists(r)
             if enable:
-                check = r.su('grep -qxF %s %s' % (shlex.quote(mod), shlex.quote(ORIG_LIST)),
-                             quiet=True, timeout=20)
-                if check.ok:
+                # 先解除停用标记，再确保出现在 modules.list：只做后者时
+                # 模块仍留在 disabled 里，Xposed 会继续按停用处理。
+                if mod in disabled and not _drop_token(r, ORIG_DISABLED, mod):
+                    app.log_out('[错误] 从 disabled 清单移除 %s 失败。' % mod)
+                    return False
+                if mod in enabled:
                     app.log_out('[提示] 模块 %s 已在列表中，无需重复启用。' % mod)
                     return True
                 res = r.su('echo %s >> %s' % (shlex.quote(mod), shlex.quote(ORIG_LIST)),
                            quiet=True, timeout=20)
                 if res.ok:
-                    app.log_out('[成功] 模块 %s 已添加到列表，重启后生效。' % mod)
+                    app.log_out('[成功] 模块 %s 已启用到列表，重启后生效。' % mod)
                     return True
                 app.log_out('[错误] 写入 modules.list 失败，请检查权限。')
                 return False
-            else:
-                tmp = ORIG_LIST + '.tmp'
-                res = r.su('grep -vxF %s %s > %s' % (
-                    shlex.quote(mod), shlex.quote(ORIG_LIST), shlex.quote(tmp)),
-                    quiet=True, timeout=20)
-                if not res.ok:
-                    app.log_out('[错误] 未找到模块 %s 或 grep 不可用。' % mod)
-                    return False
-                res = r.su('mv %s %s' % (shlex.quote(tmp), shlex.quote(ORIG_LIST)),
-                           quiet=True, timeout=20)
-                if res.ok:
-                    app.log_out('[成功] 模块 %s 已从列表移除，重启后生效。' % mod)
-                    return True
-                app.log_out('[错误] 替换 modules.list 失败，请检查权限。')
-                return False
 
-        def done(_ok):
-            if not ui.widget_alive(self.tree):
+            # 停用：从 modules.list 移除，并写入 disabled 以保留"已安装但停用"的记录。
+            if not _drop_token(r, ORIG_LIST, mod):
+                app.log_out('[错误] 从 modules.list 移除 %s 失败。' % mod)
+                return False
+            r.su('grep -qxF %s %s || echo %s >> %s' % (
+                shlex.quote(mod), shlex.quote(ORIG_DISABLED),
+                shlex.quote(mod), shlex.quote(ORIG_DISABLED)),
+                quiet=True, timeout=20)
+            app.log_out('[成功] 模块 %s 已停用（已写入 disabled），重启后生效。' % mod)
+            return True
+
+        def done(ok):
+            if not ui.widget_alive(self.tree) or not ok:
+                # 失败时设备侧清单未变化，不必再读一次列表。
                 return
             self.load_modules()
 

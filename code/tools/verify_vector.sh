@@ -26,7 +26,6 @@ export PATH
 
 MODDIR=/data/adb/modules/zygisk_vector
 CLI="$MODDIR/cli"
-LOG_DIR=/data/adb/lspd/log
 
 echo "############ Vector 模块生效验证 ############"
 echo "时间: $(date '+%Y-%m-%d %H:%M:%S')"

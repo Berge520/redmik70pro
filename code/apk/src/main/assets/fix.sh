@@ -1,3 +1,4 @@
+#!/system/bin/sh
 # 一键修复「Zygisk / Vector / LSPosed 未激活」—— 手机上由 App 调用 su 执行
 # 逻辑与 code/tools/activate_remote.sh 一致，仅去掉交互、末尾输出固定结论标记。
 # 由 App 以 `su -c "sh <内置路径> fix|check"` 调用；第二个参数缺省视为 fix。
@@ -535,7 +536,6 @@ say "  重建后余量: 可用内存=$((MEMNOW / 1024))MB  swap空闲=$((SWAPFRE
 if [ "$MEMNOW" -lt 800000 ] || [ "$SWAPFREE" -lt 300000 ]; then
     say "  ⚠️ 余量偏低：请立刻停止操作手机，锁屏静置 2 分钟，让系统把后台清干净"
     say "     → 此时继续开 App / 装应用会直接触发换页抖动，进而黑屏卡死"
-    TOO_TIGHT=1
 fi
 
 # 打印日志用的辅助：real zygote 列表。

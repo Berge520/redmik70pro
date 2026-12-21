@@ -2,9 +2,10 @@
 """模式8：模块列表备份与恢复"""
 
 import os
+import shutil
 import datetime
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import messagebox, filedialog
 
 import core
 import main as ui
@@ -102,26 +103,36 @@ class BackupFrame(tk.Frame):
             if not core.is_root(app.runner):
                 app.log_out('[错误] 未获取 Root，无法读取模块列表。')
                 return None
-            folders = core.list_modules(app.runner)
-            if not folders:
-                app.log_out('[提示] 未读取到任何模块。')
-            lines = []
-            lines.append('# RootTool 模块列表备份')
-            lines.append('# 时间：%s' % datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
-            lines.append('# 设备：%s' % (core.getprop(app.runner, 'ro.product.model') or '未知'))
-            lines.append('')
-            for folder in folders:
-                name = core.read_module_name(app.runner, folder)
-                lines.append('%s\t%s' % (folder, name or ''))
-                app.log_out('  %s\t%s' % (folder, name or ''))
+            # 一次拿到 目录 / 显示名 / 状态（remove + disable 标记用 find 批量读取）
+            states = core.list_module_states(app.runner)
+            if not states:
+                # list_module_states 在「命令失败」与「确实没有模块」时都返回 []；
+                # 先确认目录可读，否则一次失败的读取会覆盖掉上一份有效备份。
+                probe = app.runner.su('ls /data/adb/modules', quiet=True, timeout=15)
+                if not probe.ok:
+                    app.log_out('[错误] 无法读取 /data/adb/modules，'
+                                '已取消本次备份（不覆盖旧备份）。')
+                    return None
+                app.log_out('[提示] /data/adb/modules 为空，将写入空备份。')
+            lines = [
+                '# RootTool 模块列表备份',
+                '# 时间：%s' % datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                '# 设备：%s' % (core.getprop(app.runner, 'ro.product.model') or '未知'),
+                '# 格式：模块目录<TAB>显示名<TAB>状态',
+                '',
+            ]
+            entries = core.module_backup_lines(states)
+            lines.extend(entries)
+            for line in entries:
+                app.log_out('  ' + line)
             try:
                 with open(self.backup_path, 'w', encoding='utf-8') as f:
                     f.write('\n'.join(lines) + '\n')
             except OSError as exc:
                 app.log_out('[错误] 写入备份失败：%s' % exc)
                 return None
-            app.log_out('[成功] 已备份 %d 个模块到 %s' % (len(folders), self.backup_path))
-            return len(folders)
+            app.log_out('[成功] 已备份 %d 个模块到 %s' % (len(states), self.backup_path))
+            return len(states)
 
         def done(count):
             if not ui.widget_alive(self.lbl_path):
@@ -151,8 +162,8 @@ class BackupFrame(tk.Frame):
         if not target:
             return
         try:
-            with open(self.backup_path, 'rb') as src, open(target, 'wb') as dst:
-                dst.write(src.read())
+            # 直接按文件复制，不把整个备份读进内存。
+            shutil.copyfile(self.backup_path, target)
             self.app.log_out('[成功] 已另存到：%s' % target)
             messagebox.showinfo('保存成功', '已保存到：\n%s' % target)
         except OSError as exc:

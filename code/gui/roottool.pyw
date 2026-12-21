@@ -7,11 +7,13 @@ RootTool 图形界面启动器
 import os
 import sys
 
-# 确保能导入同目录模块，并让 CWD 固定在本目录，
-# 避免通过快捷方式/管理员方式启动时工作目录漂移导致找不到 adb。
+# 确保能导入同目录模块。源码运行时把 CWD 固定到上一级（code/），
+# 避免通过快捷方式/管理员方式启动时工作目录漂移导致找不到 adb；
+# 打包后 __file__ 指向临时解包目录，其上一级是 %TEMP%，再改 CWD 没有意义。
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-os.chdir(os.path.dirname(HERE))
+if not getattr(sys, 'frozen', False):
+    os.chdir(os.path.dirname(HERE))
 
 
 def main():
@@ -21,6 +23,14 @@ def main():
         import tkinter.messagebox as mb
         mb.showerror('启动失败', '缺少依赖或文件：%s' % exc)
         return 1
+
+    # 单实例询问会先创建一个隐藏的 Tk 窗口，DPI 感知必须在它之前声明，
+    # 否则后续主窗口在 125%/150% 缩放下会被系统拉伸而发虚。
+    try:
+        import core
+        core.enable_dpi_awareness()
+    except Exception:
+        pass
 
     # 提权重启场景：旧实例（非管理员）会在发起提权后自行退出，并已通过
     # ELEVATED_FLAG 告知本实例。此时若仍走单实例询问，会去强杀尚在退出的

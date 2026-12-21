@@ -7,11 +7,15 @@ on:
   push:
     tags:
       - 'v*'
-  # 改动手机端 APK 源码的 PR 也跑一遍，防止合并后才发现编译不过
+  # 改动手机端 APK 源码或桌面端 GUI / 测试的 PR 也跑一遍，
+  # 防止合并后才发现编译不过或单测红。
   pull_request:
     branches: [main]
     paths:
       - 'code/apk/**'
+      - 'code/gui/**'
+      - 'code/packaging/**'
+      - 'tests/**'
       - '.github/workflows/build.yml'
 
 permissions:
@@ -41,7 +45,22 @@ jobs:
 
       - name: 编译自检（打包前确保所有源码可编译）
         working-directory: code
-        run: python -m compileall -q gui
+        run: python -m compileall -q gui ../tests
+
+      - name: 单元测试（纯函数，无需真机）
+        run: python -m unittest discover -s tests -v
+
+      - name: 校验 tag 与 APP_VERSION 一致（仅 tag 触发）
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = (Select-String -Path code\gui\core.py -Pattern "APP_VERSION = '([^']+)'").Matches.Groups[1].Value
+          if ($tag -ne $ver) {
+            Write-Error "tag $tag 与 code/gui/core.py 的 APP_VERSION $ver 不一致"
+            exit 1
+          }
+          Write-Host "tag == APP_VERSION == $ver"
 
       - name: 打包 exe
         working-directory: code
@@ -125,6 +144,19 @@ jobs:
     steps:
       - name: 检出源码
         uses: actions/checkout@v5
+
+      - name: 单元测试（纯函数，无需真机）
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Shell 语法检查（bash -n + shellcheck）
+        run: |
+          for f in code/tools/*.sh code/apk/src/main/assets/fix.sh code/apk/build.sh; do
+            echo "check $f"
+            bash -n "$f"
+          done
+          shellcheck --version
+          shellcheck -S warning -f gcc \
+            code/tools/*.sh code/apk/src/main/assets/fix.sh code/apk/build.sh
 
       - name: 安装 JDK 17
         uses: actions/setup-java@v5

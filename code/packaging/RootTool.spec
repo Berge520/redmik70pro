@@ -70,11 +70,11 @@ exe = EXE(
     strip=False,
     upx=False,
     upx_exclude=[],
-    # 固定临时解包目录：默认落在 %TEMP%\_MEIxxxxxx，退出时若被 adb server
-    # 等常驻子进程占用，引导器会弹出 "Failed to remove temporary directory"
-    # 警告。固定到 exe 同级目录后位置可预测、便于排查与手动清理。
-    # 设为 None 则回到系统默认 %TEMP%。
-    runtime_tmpdir=os.path.join(ROOT, 'runtime') if os.path.isdir(os.path.join(ROOT, 'runtime')) else None,
+    # 不指定固定解包目录：spec 在构建机上求值，写绝对路径会把构建机目录
+    # 烧进 exe；写相对路径又取决于运行时的 CWD，二者都比系统默认 %TEMP%
+    # 更不可控。退出时若 adb server 占用解包文件，引导器可能提示临时目录
+    # 无法删除，属可忽略的清理提示（可先 adb kill-server 再退出）。
+    runtime_tmpdir=None,
     console=False,          # 无控制台窗口（GUI 程序）
     disable_windowed_traceback=False,
     argv_emulation=False,
@@ -82,4 +82,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=os.path.join(SPECPATH, 'brand.ico'),   # 应用图标（多尺寸，随 exe 内嵌）
+    version=os.path.join(SPECPATH, 'version_info.txt'),  # Windows 文件属性里的版本信息
 )

@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""模式3：Fastboot 分区提权流程"""
+"""模式3：Fastboot 参数提权流程"""
 
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 
 import core
 import main as ui
@@ -21,7 +21,7 @@ class FastbootFrame(tk.Frame):
         inner = tk.Frame(p, bg=ui.C_PANEL)
         inner.pack(fill='both', expand=True, padx=14, pady=12)
 
-        ui.header(inner, 'Fastboot 分区提权流程',
+        ui.header(inner, 'Fastboot 参数提权流程',
                   '通过 Fastboot 下发 androidboot.selinux=permissive 参数，'
                   '使系统以宽松模式启动后完成提权。\n'
                   '新版 KernelSU 通常只需 [1]→[3]，之后在管理器点「越狱」即可。')
@@ -109,20 +109,29 @@ class FastbootFrame(tk.Frame):
                 side='right', padx=12)
 
     def on_device_change(self, st):
-        self.lbl_dev.configure(
-            text='设备状态：%s' % ('Fastboot 已连接' if st.fastboot else
-                                  ('ADB 已连接' if st.adb else '未检测到设备')),
-            foreground=ui.C_OK if st.any else ui.C_ERR)
+        if st.fastboot:
+            text = 'Fastboot 已连接'
+        elif st.adb:
+            text = 'ADB 已连接'
+        elif st.adb_recovery:
+            text = 'ADB 已连接（Recovery）'
+        else:
+            text = '未检测到设备'
+        self.lbl_dev.configure(text='设备状态：%s' % text,
+                               foreground=ui.C_OK if st.any else ui.C_ERR)
         self.badge_dev.configure(
             highlightbackground=ui.C_OK if st.any else ui.C_BORDER)
 
     # -----------------------------------------------------------
     def check_fb(self):
         def job(_ctl):
-            res = self.app.runner.run(['fastboot', 'getvar', 'product'], quiet=True, timeout=20)
-            ok = 'product' in res.text.lower()
-            self.app.log_out('[Fastboot 检查] %s' % ('已连接' if ok else '未检测到设备'))
-            return ok
+            product = core.fastboot_product(self.app.runner, timeout=6)
+            if product:
+                note = '' if core.match_k70(product) else '（不是红米 K70 Pro，请勿继续）'
+                self.app.log_out('[Fastboot 检查] 已连接，设备代号 %s%s' % (product, note))
+                return True
+            self.app.log_out('[Fastboot 检查] 未检测到设备')
+            return False
 
         self.app.run_task(job, busy_text='正在检查 Fastboot...', done_text='检查完毕')
 
@@ -135,9 +144,50 @@ class FastbootFrame(tk.Frame):
         self.app.run_task(job, busy_text='正在检查 Root...', done_text='检查完毕')
 
     # -----------------------------------------------------------
+    def _guard_patched(self, run_next):
+        """补丁 ≥ 切点时先确认一次，避免明知会失败还重启进 Fastboot。
+
+        补丁日期只能从 ADB 侧读；已在 Fastboot 时读不到，交给步骤 2 的
+        现场回显（permissive_report）判定，不阻止操作。
+        """
+        app = self.app
+        r = app.runner
+        if app.device.fastboot and not app.device.adb:
+            run_next()
+            return
+
+        def job(_ctl):
+            if not r.run(['adb', 'get-state'], quiet=True, timeout=5).ok:
+                return ''
+            return core.getprop(r, 'ro.build.version.security_patch',
+                                timeout=10).strip()
+
+        def done(patch):
+            def ask():
+                if not core.patch_at_or_after(patch):
+                    run_next()
+                    return
+                if not ui.confirm(
+                        '固件可能已修补',
+                        '本机安全补丁为 %s，晚于 2026-06 的修补节点，\n'
+                        'Fastboot 注入（CVE-2026-24087）大概率已被修补。\n\n'
+                        '继续只会在第 2 步被 bootloader 拒绝并中止，\n'
+                        '不会写入任何分区。是否仍要尝试？' % patch):
+                    app.log_out('[已取消] 固件可能已修补，未进入 Fastboot。')
+                    return
+                app.log_out('[提示] 本机补丁 %s 属于已修补区间，仍继续尝试。'
+                            % patch)
+                run_next()
+
+            app.ui_call(ask)
+
+        app.run_task(job, on_done=done, busy_text='正在读取固件补丁...',
+                     done_text='补丁检查完成')
+
     def step1(self):
-        self.app.run_task(self._wait_fastboot, busy_text='正在重启到 Fastboot...',
-                          done_text='Fastboot 就绪')
+        self._guard_patched(lambda: self.app.run_task(
+            self._wait_fastboot, busy_text='正在重启到 Fastboot...',
+            done_text='Fastboot 就绪'))
 
     def _wait_fastboot(self, ctl, timeout=45):
         app = self.app
@@ -146,43 +196,57 @@ class FastbootFrame(tk.Frame):
         r.run(['adb', 'reboot', 'bootloader'], quiet=True, timeout=20)
 
         app.log_out('等待设备进入 Fastboot（最长 %d 秒）...' % timeout)
-        waited = 0
-        while waited < timeout:
+        # 用墙上时钟而不是循环次数计时：设备未就绪时 fastboot 会阻塞到
+        # 单次超时，按次数累计会把"45 秒"放大成好几分钟。
+        started = time.time()
+        last_note = 0
+        while time.time() - started < timeout:
             if ctl.cancelled:
                 app.log_out('[已取消] 停止等待 Fastboot。')
                 return False
             # 单次探测设短超时：设备未就绪时命令很快返回错误，无需长阻塞。
             # quiet=True 让轮询过程中的命令行/超时不再写入日志，避免刷屏。
-            res = r.run(['fastboot', 'getvar', 'product'], quiet=True, timeout=6)
+            res = r.run(['fastboot', 'getvar', 'product'], quiet=True, timeout=3)
             if 'product' in res.text.lower():
-                app.log_out('[成功] 已进入 Fastboot。')
+                app.log_out('[成功] 已进入 Fastboot（耗时 %d 秒）。'
+                            % int(time.time() - started))
                 app.device.fastboot = True
                 app.device.adb = False
                 app.refresh_devices()
+                product = core.fastboot_product(r, timeout=6)
+                if product:
+                    note = '' if core.match_k70(product) else '（不是红米 K70 Pro，请勿继续）'
+                    app.log_out('[机型] Fastboot 代号：%s%s' % (product, note))
                 return True
+            elapsed = int(time.time() - started)
+            if elapsed - last_note >= 15:
+                last_note = elapsed
+                app.log_out('等待中... %d 秒' % elapsed)
             _sleep_cancellable(ctl, 1)
-            waited += 1
-            if waited % 15 == 0:
-                app.log_out('等待中... %d 秒' % waited)
         app.log_out('[超时] 未检测到 Fastboot 设备，请确认驱动已安装或换用 USB 2.0 接口。')
         return False
 
     def step2(self):
         def job(_ctl):
             app = self.app
+            # 只在已确认处于 Fastboot 时探测代号，避免未连接时被
+            # fastboot 内部的 "waiting for device" 阻塞十几秒。
+            product = core.fastboot_product(app.runner) if app.device.fastboot else ''
+            if product and not core.match_k70(product):
+                app.log_out('[警告] 当前 Fastboot 代号为 %s，不是红米 K70 Pro；'
+                            '该命令仅在此机型验证，继续执行风险自负。' % product)
             app.log_out('[步骤2] 设置 SELinux 宽松模式（permissive）...')
-            res = app.runner.run(
-                ['fastboot', 'oem', 'set-gpu-preemption', '0',
-                 'androidboot.selinux=permissive'],
-                quiet=True, timeout=30)
-            if res.ok:
-                app.log_out('[成功] 启动参数已下发（需继续启动系统后生效）。')
-                app.log_out('说明：该参数仅本次启动有效，属临时修改。')
-            else:
-                app.log_out('[警告] 命令返回非 0，部分机型不支持该 OEM 命令。')
-            return res.ok
+            res, kind = core.fastboot_set_selinux(app.runner, permissive=True)
+            return self._report_permissive(app, res, kind)
 
-        self.app.run_task(job, busy_text='正在下发 SELinux 参数...', done_text='参数已下发')
+        self.app.run_task(job, busy_text='正在下发 SELinux 参数...', done_text='参数下发结束')
+
+    def _report_permissive(self, app, res, kind):
+        """把 fastboot 下发结果翻译成结论，返回是否成功。"""
+        ok, lines = core.permissive_report(kind, res.first())
+        for line in lines:
+            app.log_out(line)
+        return ok
 
     def step3(self):
         def job(_ctl):
@@ -205,42 +269,35 @@ class FastbootFrame(tk.Frame):
         app = self.app
         r = app.runner
         app.log_out('[步骤4] 等待系统启动完成（最长 %d 秒）...' % timeout)
-        waited = 0
-        while waited < timeout:
+        # 同上：adb wait-for-device 在设备未就绪时会阻塞到单次超时，
+        # 必须用墙上时钟计时，否则实际等待时间远超这里写的 180 秒。
+        started = time.time()
+        last_note = 0
+        while time.time() - started < timeout:
             if ctl.cancelled:
                 app.log_out('[已取消] 停止等待。')
                 return False
-            r.run(['adb', 'wait-for-device'], quiet=True, timeout=20)
-            boot = core.getprop(r, 'sys.boot_completed', timeout=15)
+            r.run(['adb', 'wait-for-device'], quiet=True, timeout=5)
+            boot = core.getprop(r, 'sys.boot_completed', timeout=10)
             if boot == '1':
-                app.log_out('[成功] 系统已完全启动（耗时 %d 秒）。' % waited)
+                app.log_out('[成功] 系统已完全启动（耗时 %d 秒）。'
+                            % int(time.time() - started))
                 app.refresh_devices()
                 return True
+            elapsed = int(time.time() - started)
+            if elapsed - last_note >= 20:
+                last_note = elapsed
+                app.log_out('等待中... %d 秒' % elapsed)
             _sleep_cancellable(ctl, 2)
-            waited += 2
-            if waited % 20 == 0:
-                app.log_out('等待中... %d 秒' % waited)
         app.log_out('[超时] 等待超时，请确认手机是否已进入桌面。')
         return False
 
     def step5(self):
         def job(_ctl):
             app = self.app
-            r = app.runner
-            ksud = core.find_ksud()
             app.log_out('[步骤5] 推送 ksud...')
-            if not ksud:
-                app.log_out('[错误] 工具目录（或 tools/）下找不到 ksud 文件。')
-                return False
-            if not r.run(['adb', 'push', ksud, '/data/local/tmp/'],
-                         quiet=True, timeout=90).ok:
-                app.log_out('[错误] adb push 失败，请确认设备已启动并连接。')
-                return False
-            if not r.shell('chmod 777 /data/local/tmp/ksud', quiet=True, timeout=20).ok:
-                app.log_out('[错误] chmod 失败。')
-                return False
-            app.log_out('[成功] ksud 已推送并赋权。')
-            return True
+            ok, _msg = core.push_ksud(app.runner, log=app.log_out)
+            return ok
 
         self.app.run_task(job, busy_text='正在推送 ksud...', done_text='推送完成')
 
@@ -248,8 +305,12 @@ class FastbootFrame(tk.Frame):
         def job(ctl):
             app = self.app
             r = app.runner
+            if not core.mqsas_present(r):
+                app.log_out('[失败] 未发现 miui.mqsas 服务：该固件已修补 MQSAS'
+                            '（HyperOS 3.0.304+ 起），service call 不会成功。')
+                return False
             app.log_out('[步骤6] 执行 service call 漏洞...')
-            res = r.run(['adb', 'shell', core.EXPLOIT_CMD], quiet=True, timeout=40)
+            res = core.run_exploit(r)
             if not res.ok:
                 app.log_out('[错误] service call 执行失败。')
                 return False
@@ -266,12 +327,7 @@ class FastbootFrame(tk.Frame):
 
     @staticmethod
     def _dump_ksulog(app):
-        res = app.runner.shell('cat /sdcard/ksulog.txt', quiet=True, timeout=15)
-        if res.lines:
-            app.log_out('---------- /sdcard/ksulog.txt ----------')
-            for line in res.lines[-25:]:
-                app.log_out(line)
-            app.log_out('----------------------------------------')
+        core.log_ksulog(app.runner, app.log_out)
 
     def step7(self):
         def job(_ctl):
@@ -287,6 +343,9 @@ class FastbootFrame(tk.Frame):
 
     # -----------------------------------------------------------
     def do_all(self):
+        self._guard_patched(self._do_all_confirmed)
+
+    def _do_all_confirmed(self):
         if not ui.confirm(
                 '确认一键流程',
                 '将依次执行：\n'
@@ -300,13 +359,18 @@ class FastbootFrame(tk.Frame):
                 '全程需要数分钟，期间请勿断开 USB。是否开始？'):
             return
         # 流程长达数分钟，期间禁用入口按钮，避免用户重复点击。
-        # （run_task 的 _busy 也会拦截并发任务，这里只是给出更直观的反馈。）
+        # 必须等 run_task 受理后再禁用：若已有任务在跑，run_task 会弹窗拒绝
+        # 且不会回调 on_done，此时若已禁用按钮，入口会一直卡死。
+        started = self.app.run_task(
+            self._work_all, on_done=self._restore_all_btn,
+            on_error=lambda _exc: self._restore_all_btn(),
+            busy_text='正在执行一键流程...', done_text='一键流程结束')
+        if not started:
+            return
         try:
             self.btn_all.state(['disabled'])
         except tk.TclError:
             pass
-        self.app.run_task(self._work_all, on_done=self._restore_all_btn,
-                          busy_text='正在执行一键流程...', done_text='一键流程结束')
 
     def _restore_all_btn(self, _result=None):
         """一键流程结束（成功/失败/取消）后恢复入口按钮。"""
@@ -327,11 +391,20 @@ class FastbootFrame(tk.Frame):
             app.log_out('[已取消] 一键流程已中断。')
             return False
 
-        app.log_out('[步骤2] 设置 SELinux 宽松模式...')
-        res = r.run(['fastboot', 'oem', 'set-gpu-preemption', '0',
-                     'androidboot.selinux=permissive'], quiet=True, timeout=30)
-        if not res.ok:
-            app.log_out('[警告] SELinux 参数下发返回非 0，部分机型不支持该 OEM 命令，继续尝试。')
+        product = core.fastboot_product(r)
+        if product and not core.match_k70(product):
+            app.log_out('[中止] 当前 Fastboot 设备代号为 %s，不是红米 K70 Pro（manet）。'
+                        % product)
+            app.log_out('      为避免误操作其他机型，一键流程已停止。')
+            return False
+        if product:
+            app.log_out('[机型] Fastboot 代号 %s，符合红米 K70 Pro。' % product)
+
+        app.log_out('[步骤2] 设置 SELinux 宽松模式（permissive）...')
+        res, kind = core.fastboot_set_selinux(r, permissive=True)
+        if not self._report_permissive(app, res, kind):
+            app.log_out('[中止] 宽松模式未生效，一键流程结束；请先解决固件/机型问题。')
+            return False
 
         if ctl.cancelled:
             app.log_out('[已取消] 一键流程已中断。')
@@ -351,25 +424,24 @@ class FastbootFrame(tk.Frame):
             app.log_out('[已取消] 一键流程已中断。')
             return False
 
-        ksud = core.find_ksud()
         app.log_out('[步骤5] 推送 ksud...')
-        if not ksud:
-            app.log_out('[错误] 找不到 ksud 文件。')
+        ok, _msg = core.push_ksud(r, log=app.log_out, require_chmod=False)
+        if not ok:
             return False
-        if not r.run(['adb', 'push', ksud, '/data/local/tmp/'],
-                     quiet=True, timeout=90).ok:
-            app.log_out('[错误] adb push 失败。')
-            return False
-        if not r.shell('chmod 777 /data/local/tmp/ksud', quiet=True, timeout=20).ok:
-            app.log_out('[警告] chmod 未成功，后续提权可能失败。')
-        app.log_out('[成功] ksud 已推送。')
 
         if ctl.cancelled:
             app.log_out('[已取消] 一键流程已中断。')
             return False
 
+        if not core.mqsas_present(r):
+            app.log_out('[跳过] 未发现 miui.mqsas 服务：本机 MQSAS 已被修补，步骤 6 不会成功。')
+            app.log_out('      新版 KernelSU 请直接在管理器点「越狱」尝试。')
+            app.log_out('')
+            app.log_out('提示：当前 SELinux 为宽松模式，建议执行 [7. 恢复 SELinux 强制] 提升安全性。')
+            return True
+
         app.log_out('[步骤6] 执行漏洞提权...')
-        r.run(['adb', 'shell', core.EXPLOIT_CMD], quiet=True, timeout=40)
+        core.run_exploit(r)
         _sleep_cancellable(ctl, 3)
         if core.is_root(r):
             app.log_out('[成功] Root 已获取。')

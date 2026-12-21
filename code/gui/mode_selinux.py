@@ -2,7 +2,7 @@
 """模式4：SELinux 模式切换（ADB / Fastboot）"""
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import messagebox
 
 import core
 import main as ui
@@ -65,7 +65,12 @@ class SelinuxFrame(tk.Frame):
         ui.button(rb, '切换为 Enforcing', lambda: self.set_mode(True))
 
     def on_device_change(self, st):
-        if st.adb:
+        # 有任务在跑时不自动发起读取，避免 run_task 弹「请稍候」打断用户；
+        # 任务结束后用户可点「读取当前状态」刷新。
+        if self.app.busy:
+            return
+        # Recovery 下 adb 也可用（第三方 Recovery 提供 root shell），一并尝试读取。
+        if st.adb_usable:
             cached = self.app.mode_cache.get('selinux')
             if cached:
                 self._apply_state(cached)
@@ -97,7 +102,7 @@ class SelinuxFrame(tk.Frame):
 
     # -----------------------------------------------------------
     def refresh_state(self):
-        if not self.app.device.adb:
+        if not self.app.device.adb_usable:
             self.lbl_state.configure(text='—', fg=ui.C_MUTED)
             self.lbl_how.configure(text='ADB 未连接，无法读取 SELinux 状态')
             return
@@ -122,6 +127,14 @@ class SelinuxFrame(tk.Frame):
         if not st.any:
             messagebox.showwarning('未检测到设备', '请连接手机并进入 ADB 或 Fastboot 模式。')
             return
+        # Recovery 下 adb 仍可用，不能因为 st.adb 为假就落到 Fastboot 分支
+        # （此时没有 Fastboot 设备，下发 oem 命令必然失败）。
+        if not st.adb_usable and not st.fastboot:
+            messagebox.showwarning(
+                '设备未就绪',
+                '当前设备状态无法切换 SELinux：\n'
+                '请先授权 USB 调试（ADB），或重启进入 Fastboot 模式。')
+            return
 
         target = 'Enforcing（强制）' if enforcing else 'Permissive（宽松）'
         if not ui.confirm('确认切换', '确定要切换 SELinux 为 %s 吗？' % target):
@@ -131,7 +144,7 @@ class SelinuxFrame(tk.Frame):
             r = app.runner
             app.log_out('---------- SELinux 切换为 %s ----------' % target)
 
-            if st.adb:
+            if st.adb_usable:
                 arg = '1' if enforcing else '0'
                 app.log_out('通过 ADB 执行 setenforce %s...' % arg)
                 res = r.su('setenforce ' + arg, quiet=True, timeout=20)
@@ -144,13 +157,11 @@ class SelinuxFrame(tk.Frame):
             # Fastboot 分支
             value = 'enforcing' if enforcing else 'permissive'
             app.log_out('通过 Fastboot 下发 androidboot.selinux=%s ...' % value)
-            res = r.run(['fastboot', 'oem', 'set-gpu-preemption', '0',
-                         'androidboot.selinux=' + value], quiet=True, timeout=30)
-            if not res.ok:
-                app.log_out('[错误] Fastboot 命令执行失败。')
-                return ('fastboot', False)
-            app.log_out('[成功] 参数已下发。注意：需继续启动系统后生效。')
-            return ('fastboot', True)
+            res, kind = core.fastboot_set_selinux(r, permissive=not enforcing)
+            ok, lines = core.permissive_report(kind, res.first())
+            for line in lines:
+                app.log_out(line)
+            return ('fastboot', ok)
 
         def done(result):
             # 弹窗必须在主线程执行（Tk 非线程安全）

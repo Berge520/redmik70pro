@@ -7,14 +7,53 @@
 set -euo pipefail
 
 SDK="${1:-${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}}"
-BT="$SDK/build-tools/36.0.0"
-PLATFORM="$SDK/platforms/android-37.0/android.jar"
+
+# 不写死版本号：取已安装的最高 build-tools 与最高 platform，
+# 避免 SDK 升级（或 runner 预装版本变化）后脚本失效。
+# 用通配符遍历目录而不是 `ls | grep`：目录名含空格/特殊字符时也不会解析错。
+pick_build_tools() {
+  local best=""
+  local entry name
+  for entry in "$SDK"/build-tools/*; do
+    [ -d "$entry" ] || continue
+    name=${entry##*/}
+    case "$name" in
+      *[!0-9.]*) continue ;;   # 跳过 36.0.0-rc1 之类的预览版本
+    esac
+    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$name" | sort -V | tail -n 1)" = "$name" ]; then
+      best=$name
+    fi
+  done
+  printf '%s' "$best"
+}
+
+pick_platform() {
+  local best=""
+  local entry name
+  for entry in "$SDK"/platforms/android-*; do
+    [ -d "$entry" ] || continue
+    name=${entry##*/}
+    case "${name#android-}" in
+      *[!0-9.]*) continue ;;   # 跳过 android-Baklava 等预览目录
+    esac
+    if [ -z "$best" ] || [ "$(printf '%s\n%s\n' "$best" "$name" | sort -V | tail -n 1)" = "$name" ]; then
+      best=$name
+    fi
+  done
+  printf '%s' "$best"
+}
+
+BT_NAME=$(pick_build_tools)
+PLATFORM_DIR=$(pick_platform)
+[ -n "$BT_NAME" ] || { echo "[ERROR] no build-tools found under $SDK"; exit 1; }
+[ -n "$PLATFORM_DIR" ] || { echo "[ERROR] no platform found under $SDK"; exit 1; }
+BT="$SDK/build-tools/$BT_NAME"
+PLATFORM="$SDK/platforms/$PLATFORM_DIR/android.jar"
 PROJ="$(cd "$(dirname "$0")" && pwd)"
 SRC="$PROJ/src/main"
 OUT="$PROJ/build"
 DIST="$PROJ/dist"
 
-PKG=com.redmik70pro.zygiskfix
 APK="$DIST/ZygiskFix.apk"
 ALIGNED="$OUT/aligned.apk"
 

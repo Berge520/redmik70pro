@@ -46,7 +46,15 @@ run() {
     if [ "$R_IS_ROOT" = "1" ]; then
         "$@"
     elif [ "$R_AS_ROOT" = "1" ]; then
-        su -c "$*" 2>/dev/null
+        # ⚠️ `run sh -c "带空格的命令"` 不能直接 su -c "$*"：
+        #    那会变成 `su -c "sh -c 只取第一段"`，命令被截断。
+        #    这里把 -c 之后的整段原样交给 su -c，保留其内部语法。
+        if [ "$1" = "sh" ] && [ "$2" = "-c" ]; then
+            shift 2
+            su -c "$*" 2>/dev/null
+        else
+            su -c "$*" 2>/dev/null
+        fi
     else
         "$@"
     fi
@@ -108,7 +116,7 @@ fi
 SEL=$(run getenforce 2>/dev/null)
 say "  SELinux=$( [ -n "$SEL" ] && echo "$SEL" || echo 未知 )"
 if [ "$SEL" = "Permissive" ]; then
-    say "  · 提示：宽容模式不是必须的（实测 Enforcing 下注入同样成功）"
+    say "  · 提示：宽松模式不是必须的（实测 Enforcing 下注入同样成功）"
 fi
 if ! run test -d /data/adb/modules; then
     say "  ✗ 读不到 /data/adb/modules —— 说明当前没有可用 Root，脚本无法继续"
@@ -123,9 +131,9 @@ if run test -x "$NEO_BIN"; then
     KIND=neo
 elif run ls "$MODDIR"/bin/*/zygiskd "$MODDIR/bin/zygiskd" >/dev/null 2>&1; then
     KIND=next
-elif [ -n "$(run sh -c 'pgrep -f zygisk-ptrace64')" ]; then
+elif [ -n "$(run sh -c "pgrep -f '[z]ygisk-ptrace64'")" ]; then
     KIND=neo
-elif [ -n "$(run sh -c 'pgrep -f zn-nsdaemon-zygote')" ]; then
+elif [ -n "$(run sh -c "pgrep -f '[z]n-nsdaemon-zygote'")" ]; then
     KIND=next
 elif run test -d "$NEO_TMP"; then
     KIND=neo
@@ -151,7 +159,7 @@ neo)
     run rm -f "$NEO_TMP/init_monitor"
     run sh -c "cd $MODDIR && export TMP_PATH=$NEO_TMP && nohup ./bin/zygisk-ptrace64 monitor > $MON_LOG 2>&1 < /dev/null &"
     sleep 3
-    say "  monitor 进程: $(run sh -c 'pgrep -f zygisk-ptrace64' | tr '\n' ' ')"
+    say "  monitor 进程: $(run sh -c "pgrep -f '[z]ygisk-ptrace64'" | tr '\n' ' ')"
     ;;
 next)
     # 不能直接跑 post-fs-data.sh（末行前台常驻会导致会话挂死），照搬前置动作后自行后台化
@@ -160,7 +168,7 @@ next)
     run sh -c "[ -f /data/adb/zygisksu/modules_info ] && mv /data/adb/zygisksu/modules_info /data/adb/zygisksu/modules_info.old"
     run sh -c "cd $MODDIR && nohup ./bin/zygiskd daemon > $MON_LOG 2>&1 < /dev/null &"
     sleep 3
-    NSD=$(run sh -c 'pgrep -f zn-nsdaemon-zygote' | tr '\n' ' ')
+    NSD=$(run sh -c "pgrep -f '[z]n-nsdaemon-zygote'" | tr '\n' ' ')
     say "  zygiskd / zn-nsdaemon-zygote: ${NSD:-（尚未出现，注入派生后才有）}"
     ;;
 esac
@@ -235,7 +243,7 @@ fi
 if [ "$XP" = "none" ]; then
     say "  · 未安装 Vector / LSPosed，跳过（Zygisk 部分已完成）"
 else
-    VD=$(run sh -c "pgrep -f vectord" | head -1)
+    VD=$(run sh -c "pgrep -f '[v]ectord'" | head -1)
     say "  框架=$XP  CLI=$XP_CLI"
     say "  vectord 进程=${VD:-（无）}"
     say "  已启用模块（注册级）:"

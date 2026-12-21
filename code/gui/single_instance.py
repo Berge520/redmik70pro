@@ -70,12 +70,25 @@ def acquire_mutex():
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
                                       wintypes.LPCWSTR]
     kernel32.CreateMutexW.restype = wintypes.HANDLE
+    # HANDLE 在 64 位下是 8 字节，未声明 argtypes 会被截断成 32 位。
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    # 必须先清空 last error：CreateMutexW 新建成功时不保证把它置 0，
+    # 上一次调用残留的 183 会让"新建成功"被误判成"已有实例"。
+    kernel32.SetLastError.argtypes = [wintypes.DWORD]
+    kernel32.SetLastError.restype = None
+    kernel32.SetLastError(0)
     handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
     if not handle:
         # 极端情况下创建失败，保守放行，避免误挡用户启动。
         return True
+    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+        # 已存在同名互斥体：本进程拿到的只是"打开"的句柄，并不持有所有权。
+        # 立刻关闭，避免 wait_for_release / confirm_replace 反复重试时泄漏句柄。
+        kernel32.CloseHandle(handle)
+        return False
     _mutex_handle = handle
-    return kernel32.GetLastError() != ERROR_ALREADY_EXISTS
+    return True
 
 
 def write_registry():
@@ -120,6 +133,14 @@ def pid_alive(pid):
     kernel32 = ctypes.windll.kernel32
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     SYNCHRONIZE = 0x00100000
+    # 64 位下 HANDLE 是 8 字节：不声明参数/返回类型会被截断成 32 位，
+    # 导致 OpenProcess 拿到错句柄、CloseHandle 关错对象。
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
     handle = kernel32.OpenProcess(
         PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
     if not handle:
@@ -353,7 +374,8 @@ def confirm_replace():
         root2.destroy()
         return False
 
-    # 旧实例关闭后会释放互斥体，此处再次尝试抢占。
-    time.sleep(0.3)
-    acquire_mutex()
+    # 旧实例关闭后由系统释放互斥体；最多等 3 秒再抢占，减少"旧实例还在
+    # 收尾、新实例已经启动"造成的双实例窗口。超时也继续启动：此时用户已
+    # 明确选择替换旧实例，卡住不让开反而更糟。
+    wait_for_release(timeout=3.0)
     return True

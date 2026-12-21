@@ -62,7 +62,7 @@ class SafeModeFrame(tk.Frame):
             '1. 让手机重启。',
             '2. 在开机出现品牌 Logo 时长按音量下键进入安全模式。',
             '3. 进入桌面后，此时 KernelSU 已禁用所有模块。',
-            '4. 打开 KernelSU Manager，卸载导致异常的模块。',
+            '4. 打开 KernelSU 管理器，卸载导致异常的模块。',
             '5. 重启手机退出安全模式。',
             '6. 回到模式 1 确认 Root 已恢复，再逐步排查模块。',
             '',
@@ -75,7 +75,8 @@ class SafeModeFrame(tk.Frame):
                      justify='left').pack(anchor='w')
 
     def on_device_change(self, st):
-        if st.adb:
+        if st.adb and not self.app.busy:
+            # 有任务在跑时不自动检查，避免 run_task 拒绝后弹出「请稍候」。
             self.check_marker()
 
     # -----------------------------------------------------------

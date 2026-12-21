@@ -36,7 +36,9 @@ detect_zygisk() {
         echo neo
         return
     fi
-    if [ -x "$MODDIR/bin/zygiskd" ] || [ -x "$MODDIR/bin/zygiskd64" ]; then
+    # 注意：NeoZygisk 自己也带 bin/zygiskd64（monitor fork 出的注入守护进程），
+    # 所以只能用 bin/zygiskd（软链）或 bin/<abi>/zygiskd 作为 Zygisk Next 的证据。
+    if [ -x "$MODDIR/bin/zygiskd" ] || ls "$MODDIR"/bin/*/zygiskd >/dev/null 2>&1; then
         echo next
         return
     fi
@@ -57,6 +59,49 @@ detect_zygisk() {
 
 KIND=$(detect_zygisk)
 echo "===== [0] 框架识别: $KIND ====="
+
+# 可选：强制指定框架。由 gen_fix_variants.py 生成的专用版会在文件开头写入
+# FORCE_KIND=neo / next；手工运行本脚本时留空，走上面的自动识别。
+FORCE_KIND="${FORCE_KIND:-}"
+if [ -n "$FORCE_KIND" ]; then
+    case "$FORCE_KIND" in
+    neo|next) ;;
+    *)
+        echo "ERROR: FORCE_KIND 只能是 neo / next（当前：$FORCE_KIND）"
+        exit 2
+        ;;
+    esac
+    # ★ 专用版必须与设备实际框架一致再动手：实测出现过 NeoZygisk 因自带
+    #   bin/zygiskd64 被误判成 Zygisk Next，继续执行还重启了 zygote。
+    #   这里先用自动探测结果做交叉校验，不一致就直接中止、不做任何修改。
+    if [ "$KIND" != "none" ] && [ "$KIND" != "$FORCE_KIND" ]; then
+        echo "ERROR: 本机实际框架是 $KIND，与专用版固定的 $FORCE_KIND 不符，已中止。"
+        echo "       请改用对应的专用版，或用通用版 fix_zygisk.sh（自动识别）。"
+        exit 1
+    fi
+    case "$FORCE_KIND" in
+    neo)
+        if [ "$KIND" = "none" ] && [ ! -x "$NEO_BIN" ] && [ ! -d "$NEO_TMP" ]; then
+            echo "ERROR: 未检测到 NeoZygisk（既无 $NEO_BIN 也无 $NEO_TMP）"
+            echo "       若设备装的是 Zygisk Next，请改用 fix_zygisknext.sh，"
+            echo "       或使用通用版 fix_zygisk.sh（自动识别）。"
+            exit 1
+        fi
+        ;;
+    next)
+        # 同样不能用 zygiskd64 兜底（见 detect_zygisk 的说明）。
+        if [ "$KIND" = "none" ] && [ ! -x "$MODDIR/bin/zygiskd" ] && \
+           ! ls "$MODDIR"/bin/*/zygiskd >/dev/null 2>&1; then
+            echo "ERROR: 未检测到 Zygisk Next（无 $MODDIR/bin/zygiskd）。"
+            echo "       若设备装的是 NeoZygisk，请改用 fix_neozygisk.sh，"
+            echo "       或使用通用版 fix_zygisk.sh（自动识别）。"
+            exit 1
+        fi
+        ;;
+    esac
+    KIND="$FORCE_KIND"
+    echo "===== [0] 框架识别: $KIND（专用版，已通过一致性校验）====="
+fi
 
 case "$KIND" in
 neo)
@@ -80,7 +125,15 @@ neo)
     cat "$MON_LOG" 2>/dev/null
     ;;
 next)
-    echo "  → Zygisk Next（入口 $MODDIR/bin/zygiskd）"
+    # 标准安装是 bin/zygiskd（软链 → zygiskd64）；个别版本只有 bin/<abi>/zygiskd，
+    # 这里解析出实际可执行文件，避免 "No such file or directory"。
+    ZN_EXEC="$MODDIR/bin/zygiskd"
+    [ -x "$ZN_EXEC" ] || ZN_EXEC=$(ls "$MODDIR"/bin/*/zygiskd 2>/dev/null | head -1)
+    echo "  → Zygisk Next（入口 $ZN_EXEC）"
+    if [ -z "$ZN_EXEC" ] || [ ! -x "$ZN_EXEC" ]; then
+        echo "ERROR: 找不到 zygiskd 可执行文件（$MODDIR/bin/zygiskd 或 bin/<abi>/zygiskd）"
+        exit 1
+    fi
 
     echo "===== [1] 以 \$MODDIR 为 CWD 后台化启动 daemon ====="
     # ⚠️ 不能直接 `sh ./post-fs-data.sh`：它末行 `./bin/zygiskd daemon` 会
@@ -91,7 +144,7 @@ next)
         mv /data/adb/zygisksu/znctx /data/adb/zygisksu/znctx.old
     [ -f /data/adb/zygisksu/modules_info ] && \
         mv /data/adb/zygisksu/modules_info /data/adb/zygisksu/modules_info.old
-    nohup ./bin/zygiskd daemon > "$MON_LOG" 2>&1 &
+    nohup "$ZN_EXEC" daemon > "$MON_LOG" 2>&1 &
     sleep 3
 
     echo "  zygiskd 管理器进程:"

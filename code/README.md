@@ -16,6 +16,8 @@ code/
 ├─ gui/                       程序源码（Python，零依赖）
 │  ├─ roottool.pyw            启动器（双击运行，无控制台窗口）
 │  ├─ main.py                 主窗口：侧栏导航 / 状态栏 / 实时日志
+│  ├─ ui_theme.py             界面主题：配色 / 字体 / 自动刷新间隔
+│  ├─ ui_widgets.py           控件工厂：卡片 / 按钮 / 表格 / 日志框（由 main 统一转发）
 │  ├─ branding.py             应用图标：纯标准库生成多尺寸 ico（打包 + 窗口图标）
 │  ├─ assets/                 界面资源
 │  │  └─ brand.ico            应用图标（由 branding.py 生成）
@@ -24,8 +26,9 @@ code/
 │  ├─ xposed_core.py          Xposed 框架探测与作用域操作（供 core.py 转发的独立后端）
 │  ├─ single_instance.py      单实例检测（重复启动时询问是否结束旧实例）
 │  ├─ mode_status.py          模式 1   设备状态检测
+│  ├─ status_report.py        └ 状态行 / 日志 / 复制文本构造（纯函数，有单测）
 │  ├─ mode_adb.py             模式 2   ADB 直连提权
-│  ├─ mode_fastboot.py        模式 3   Fastboot 分区提权（分步 + 一键）
+│  ├─ mode_fastboot.py        模式 3   Fastboot 参数提权（分步 + 一键）
 │  ├─ mode_selinux.py         模式 4   SELinux 模式切换
 │  ├─ mode_modules.py         模式 5   Root 模块管理
 │  ├─ mode_zygisk.py          模式 6   Zygisk 崩溃修复 + Zygisk / Xposed 一键激活
@@ -59,7 +62,7 @@ code/
 │  ├─ RootTool.spec           PyInstaller 打包脚本（生成免安装 exe）
 │  └─ brand.ico               打包用应用图标（由 branding.py 生成）
 └─ scripts/                   辅助脚本与笔记
-   ├─ Connector.cmd           无线调试配对向导（IP / 端口 / 配对码）
+   ├─ Connector.cmd           无线调试配对与连接向导（连接端口 / 配对端口 / 配对码）
    └─ readme.txt              手动命令速查笔记
 ```
 
@@ -120,8 +123,38 @@ python -m PyInstaller --noconfirm --clean packaging\RootTool.spec
 可使用小米官方驱动，或通用的 Google USB Driver（`android_winusb.inf`）。
 
 > 提示：exe 为单文件模式，首次运行会自解压到临时目录，启动会略慢（秒级），属正常现象；
-> 日志写在 exe 同级的 `logs/`，故请勿把 exe 放在只读目录（如受保护的
-> `C:\Program Files`）下运行。
+> 日志优先写在 exe 同级的 `logs/`，若该目录不可写（如放在 `C:\Program Files`），
+> 会自动回退到 `%LOCALAPPDATA%\RootTool\logs`。
+
+### 开发者：单元测试
+
+```sh
+python -m unittest discover -s tests -v
+```
+
+无需真机，覆盖 Fastboot 回显分类、机型匹配、固件评估、状态页行构造、框架探测解析
+（Zygisk / Xposed）、模块状态批量解析、日志写入等纯函数；CI 在 PR 与 tag 构建时都会执行。
+
+GUI 冒烟（需要图形环境，不进 CI）：
+
+```sh
+python tests/_gui_smoke.py
+```
+
+该脚本构造完整窗口、遍历 12 个模式、验证状态页渲染与日志裁剪，全程不启动 adb。
+
+### 开发者：固件脚本生成（专用版 = 通用版 + FORCE_KIND）
+
+`fix_neozygisk.sh` / `fix_zygisknext.sh` / `fix_lspd.sh` **不要手工修改**：
+它们由通用版 `tools/fix_zygisk.sh` 生成，区别只有文件头的 `FORCE_KIND`
+（固定框架、跳过自动探测），命令、清理顺序、zygote 重建与验证判据完全同源。
+
+```sh
+python code/tools/gen_fix_variants.py           # 改完通用版后重新生成
+python code/tools/gen_fix_variants.py --check   # 只校验是否同步（CI/单测会跑）
+```
+
+单测 `tests/test_scripts.py` 会比对生成物与通用版是否一致，手工改专用版会被判红。
 
 ---
 
@@ -167,9 +200,9 @@ python gui\roottool.pyw
 
 | 模式 | 功能 | 前置条件 |
 |------|------|----------|
-| 1 | 设备状态检测（型号 / SDK / Root / KernelSU / Fastboot 信息） | 任意连接 |
-| 2 | ADB 直连漏洞提权 | ADB 已连接 |
-| 3 | Fastboot 分区提权（分步 + 一键） | Fastboot 模式 |
+| 1 | 设备状态检测（型号 / 构建号 / 安全补丁 / 内核 / Root / KernelSU / Fastboot + 固件评估） | 任意连接 |
+| 2 | ADB 直连漏洞提权（先检查 MQSAS 是否已被修补） | ADB 已连接 |
+| 3 | Fastboot 参数提权（分步 + 一键，失败时区分「ABL 已打补丁」等原因） | Fastboot 模式 |
 | 4 | SELinux 模式切换（Permissive / Enforcing） | ADB + Root，或 Fastboot |
 | 5 | Root 模块管理（查看 / 禁用 / 启用 / 卸载） | ADB + Root |
 | 6 | Zygisk 崩溃修复向导 + Zygisk / Xposed 一键激活（自动识别 NeoZygisk / Zygisk Next） | ADB + Root |
@@ -215,8 +248,8 @@ python gui\roottool.pyw
 
 | 顺序 | 操作 | 目的 |
 |------|------|------|
-| 1 | 模式 1「设备状态检测」→ 点检测 | 确认设备型号、SDK、SELinux、当前是否已有 Root |
-| 2 | 模式 3「Fastboot 分区提权」→ [1]→[3] | **主推路径**：进 Fastboot → 下发临时 permissive → `fastboot continue` 继续启动 |
+| 1 | 模式 1「设备状态检测」→ 点检测 | 确认型号、构建号、安全补丁、内核与「固件评估」；补丁 ≥ 2026-06 请先按失效预期 |
+| 2 | 模式 3「Fastboot 参数提权」→ [1]→[3] | **主推路径**：进 Fastboot → 下发临时 permissive → `fastboot continue` 继续启动 |
 | 3 | 开机后打开手机 **KernelSU 管理器** → 点「越狱」 | 新版 KernelSU 由管理器自动完成 `ksud late-load`，即得临时 Root |
 | 4 | 模式 4「SELinux 模式切换」 | 越狱后按需恢复强制模式（`Enforcing`） |
 | 5 | 模式 5 / 10 | 管理 Root 模块、Xposed 模块 |
@@ -226,13 +259,17 @@ python gui\roottool.pyw
 
 - **模式 2「ADB 直连提权」**：设备**正常开机 + 已开 USB 调试**时可用，
   无需进 Fastboot，最省事。但 Android 14+ 上该漏洞多已修复，**成功率较低**。
-- **模式 3「Fastboot 分区提权」**：需要设备进入 Fastboot，**成功率更高**，
+- **模式 3「Fastboot 参数提权」**：需要设备进入 Fastboot，**成功率更高**，
   是主推路径。新版 KernelSU 只需执行到 **[3] 继续启动系统**，随后在
   **KernelSU 管理器点「越狱」**即可；不确定时可直接点「★ 一键完整流程」。
   仅在**旧版 KernelSU**（管理器无「越狱」按钮）时，才需继续展开下方「旧版流程」
   手动推送 `ksud` 并执行 `service call`。
 
 > 无论走哪条，成功后请打开手机上的 **KernelSU 管理器**确认为「已激活」。
+
+> 若步骤 2 返回 `Invalid Argument, Value must be 1 or 0`，说明 bootloader 已包含
+> CVE-2026-24087 补丁，本轮无法进入宽松模式，请停止后续步骤；
+> 版本节点、自检命令与回显对照见 [固件兼容性与失效节点](../docs/firmware-compatibility.md)。
 
 ### 6.4 常用按钮
 
@@ -322,7 +359,7 @@ adb shell su -c setenforce 1
 
 SELinux 两种模式：
 
-- `setenforce 0` → 宽容模式（Permissive）
+- `setenforce 0` → 宽松模式（Permissive）
 - `setenforce 1` → 强制模式（Enforcing）
 
 ---
@@ -342,14 +379,18 @@ SELinux 两种模式：
 
 ### 无线调试配对（`scripts/Connector.cmd`）
 
-当无法使用 USB 连接、需通过 Wi-Fi 调试时，用该向导完成配对：
+当无法使用 USB 连接、需通过 Wi-Fi 调试时，用该向导完成「配对 + 连接」：
 
-1. 手机开启「开发者选项 → 无线调试」，进入后选择「使用配对码配对设备」，
-   记下屏幕上显示的 **IP**、**端口** 与 **配对码**；
-2. 双击运行 `scripts/Connector.cmd`，按提示依次输入上述三项；
-3. 显示「授权完成 / 已连接」即成功（需 Android 11 及以上）。
+1. 手机开启「开发者选项 → 无线调试」，主页面显示 **IP 地址和端口**——
+   这里的端口是**连接端口**；
+2. 点「使用配对码配对设备」，弹窗里另有一组 **IP:端口** 与 **配对码**——
+   这里的端口是**配对端口**，与连接端口**不是同一个**；
+3. 双击运行 `scripts/Connector.cmd`，按提示依次输入 IP、连接端口、配对端口、配对码；
+4. 脚本先执行 `adb pair` 配对，再执行 `adb connect` 连接，最后打印设备列表；
+   列表中 `<IP>:<连接端口>` 状态为 `device` 即成功（需 Android 11 及以上）。
 
-> 该脚本依赖 `adb` 已在 PATH 中（或与脚本同级）。
+> 脚本优先使用仓库自带的 `code/tools/adb.exe`，找不到时才回退到 `PATH`。
+> 配对弹窗有时效，超时关闭后需重新点开（配对端口与配对码都会改变）。
 
 ---
 

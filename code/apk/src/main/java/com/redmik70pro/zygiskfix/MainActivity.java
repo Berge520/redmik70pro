@@ -13,6 +13,8 @@ import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.system.Os;
+import android.system.StructStat;
 import android.view.View;
 import android.widget.Button;
 import android.widget.ScrollView;
@@ -21,11 +23,13 @@ import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
@@ -554,19 +558,14 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * 外部脚本候选路径，按优先级尝试。
+     * 外部脚本候选路径。
      *
-     * 为什么不是只用一个路径：真机验证发现 /sdcard/Download 的所有者是 u0_a245、
-     * 权限 2770，而本应用 uid 是 10295、没有存储权限，**读不进去**。
-     * 写成单路径会让「外部脚本」功能表面存在、实际永远回落内置副本。
-     *
-     * /data/local/tmp 权限 1777，任何 uid 都能读，adb push 也直接可用，
-     * 所以放在第一位。sdcard 路径保留在后面：万一以后给了存储权限仍可用。
+     * 只保留 /data/local/tmp：该目录 1777、adb push 可直接写入，是唯一稳定
+     * 可用的更新通道。/sdcard/Download 的所有者是 media_rw（不是 root/shell），
+     * 且本应用没有存储权限，既读不到、也会被下面的属主校验拒绝，故不再列入。
      */
     private static final String[] EXTERNAL_SCRIPTS = {
             "/data/local/tmp/fix.sh",
-            "/sdcard/Download/fix.sh",
-            "/storage/emulated/0/Download/fix.sh",
     };
 
     /**
@@ -587,7 +586,7 @@ public class MainActivity extends Activity {
                 append("[App] 使用外部脚本 " + path
                         + "（" + f.length() + "B, "
                         + new SimpleDateFormat("MM-dd HH:mm", Locale.US).format(new Date(f.lastModified()))
-                        + "）\n");
+                        + ", sha256=" + shortDigest(f) + "）\n");
                 return f;
             }
             append("[App] 跳过 " + path + "（" + reason + "）\n");
@@ -624,7 +623,46 @@ public class MainActivity extends Activity {
             // adb push 出来常见 600 root，root 能读但 App 不行，给出可直接照抄的修法
             return "无读权限（需 chmod 644）";
         }
+        // 外部脚本会以 root 执行，而 /data/local/tmp 是 1777 世界可写目录：
+        // 若不校验属主，任意本机 App 都能投放一份脚本，等用户点「一键激活」
+        // 时以 root 执行。只接受 root(0) / shell(2000) 所有且组、其他用户
+        // 不可写的文件，并拒绝任何普通应用可伪造的副本。
+        try {
+            StructStat st = Os.stat(path);
+            if (st.st_uid != 0 && st.st_uid != 2000) {
+                return "属主不是 root/shell（uid=" + st.st_uid + "），拒绝以 root 执行";
+            }
+            int perm = st.st_mode & 0777;
+            if ((perm & 0022) != 0) {
+                return String.format(Locale.US,
+                        "权限过宽（%o），组或其他用户可写，请 chmod 644", perm);
+            }
+            append("[App] 外部脚本属主 uid=" + st.st_uid + "，权限="
+                    + String.format(Locale.US, "%o", perm) + "\n");
+        } catch (Exception e) {
+            return "无法读取文件属性(" + e.getMessage() + ")";
+        }
         return null;
+    }
+
+    /** 外部脚本的 SHA-256 前 12 位，写进日志便于和仓库版本比对。 */
+    private static String shortDigest(File file) {
+        try (InputStream in = new FileInputStream(file)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                md.update(buf, 0, n);
+            }
+            byte[] digest = md.digest();
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 6; i++) {
+                sb.append(String.format(Locale.US, "%02x", digest[i]));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return "n/a";
+        }
     }
 
     /**

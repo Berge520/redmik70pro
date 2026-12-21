@@ -7,8 +7,35 @@ rem ============================================================
 setlocal EnableDelayedExpansion
 
 if "%~1"=="" (set SDK=D:\Android\Sdk) else (set SDK=%~1)
-set BT=%SDK%\build-tools\36.0.0
-set PLATFORM=%SDK%\platforms\android-37.0\android.jar
+
+rem 取「版本号首段最大」的 build-tools / platform。
+rem 不能用 dir /o-n 的字典序：它会把 9.0.0 排在 36.0.0 前面、把 android-9
+rem 排在 android-36 前面，装了旧 SDK 的机器就会选到过旧的版本而编译失败。
+rem 预发布目录（如 android-Baklava）首段不是数字，直接跳过。
+set "BT="
+set "BT_MAJOR=0"
+for /f "delims=" %%D in ('dir /b /ad "%SDK%\build-tools" 2^>nul') do (
+  set "MAJOR="
+  for /f "tokens=1 delims=." %%M in ("%%D") do set "MAJOR=%%M"
+  set "ISNUM=1"
+  for /f "delims=0123456789." %%X in ("%%D") do set "ISNUM=0"
+  if "!ISNUM!"=="1" if !MAJOR! gtr !BT_MAJOR! if exist "%SDK%\build-tools\%%D\aapt2.exe" (
+    set "BT_MAJOR=!MAJOR!"
+    set "BT=%SDK%\build-tools\%%D"
+  )
+)
+set "PLATFORM="
+set "API_MAJOR=0"
+for /f "delims=" %%D in ('dir /b /ad "%SDK%\platforms" 2^>nul') do (
+  set "MAJOR="
+  for /f "tokens=2 delims=-." %%M in ("%%D") do set "MAJOR=%%M"
+  set "ISNUM=1"
+  for /f "delims=0123456789" %%X in ("!MAJOR!") do set "ISNUM=0"
+  if "!ISNUM!"=="1" if !MAJOR! gtr !API_MAJOR! if exist "%SDK%\platforms\%%D\android.jar" (
+    set "API_MAJOR=!MAJOR!"
+    set "PLATFORM=%SDK%\platforms\%%D\android.jar"
+  )
+)
 set PROJ=%~dp0
 set SRC=%PROJ%src\main
 set OUT=%PROJ%build
@@ -18,6 +45,11 @@ set PKG=com.redmik70pro.zygiskfix
 set APK=%DIST%\ZygiskFix.apk
 set ALIGNED=%OUT%\aligned.apk
 
+rem 把实际选中的 SDK 组件打出来：多版本共存时能一眼看出用的是哪一套
+if defined BT echo using build-tools: %BT%
+if defined PLATFORM echo using platform: %PLATFORM%
+if not defined PLATFORM goto :no_platform
+if not defined BT goto :no_bt
 if not exist "%PLATFORM%" goto :no_platform
 if not exist "%BT%\aapt2.exe" goto :no_bt
 
@@ -94,14 +126,11 @@ echo install: adb install -r "%APK%"
 exit /b 0
 
 :no_platform
-echo [ERROR] android.jar not found: %PLATFORM%
+echo [ERROR] android.jar not found under %SDK%\platforms
 echo         pass SDK path as first argument: build.cmd D:\Android\Sdk
 exit /b 1
 :no_bt
-echo [ERROR] aapt2.exe not found under %BT%
-exit /b 1
-:no_r
-echo [ERROR] R.java not generated
+echo [ERROR] no usable build-tools (aapt2.exe) under %SDK%\build-tools
 exit /b 1
 :no_dex
 echo [ERROR] classes.dex not generated

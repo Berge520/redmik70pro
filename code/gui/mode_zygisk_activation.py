@@ -214,7 +214,8 @@ class ZygiskActivationMixin:
 
         # 步骤 2：重启 zygote，让注入服务捕获并注入新 zygote
         app.log_out('[步骤2] 重启 zygote，触发注入...')
-        if core.restart_zygote(r):
+        # 重建等待最长 30 秒，传入取消判据，用户点「取消」时能立刻停。
+        if core.restart_zygote(r, should_stop=lambda: ctl.cancelled):
             app.log_out('[成功] zygote 已重建，注入服务应已捕获并注入新 zygote。')
         else:
             app.log_out('[警告] 未检测到 zygote64 重建（PID 未变化），注入可能未生效。')

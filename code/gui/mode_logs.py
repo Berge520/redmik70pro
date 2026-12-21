@@ -3,13 +3,17 @@
 
 import os
 import glob
+import datetime
+import shutil
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk, messagebox, filedialog
 
 import core
 import main as ui
 
 KEEP_DAYS = 7
+# 单次预览上限：日志可能很大（长时间 adb 输出），一次性读入会卡住界面。
+VIEW_LIMIT = 512 * 1024
 
 
 class LogFrame(tk.Frame):
@@ -17,6 +21,7 @@ class LogFrame(tk.Frame):
         super().__init__(parent, bg=ui.C_BG)
         self.app = app
         self._files = []
+        self._current_path = None
 
         p = ui.panel(self)
         p.pack(fill='both', expand=True, padx=1, pady=1)
@@ -31,6 +36,8 @@ class LogFrame(tk.Frame):
         bar = tk.Frame(inner, bg=ui.C_PANEL)
         bar.pack(fill='x')
         ui.button(bar, '查看本次日志', self.load_current, accent=True)
+        ui.button(bar, '复制当前日志', self.copy_log)
+        ui.button(bar, '另存日志', self.save_as)
         ui.button(bar, '刷新列表', self.refresh)
         ui.button(bar, '打开日志目录', self.open_dir)
         ui.button(bar, '清理 %d 天前日志' % KEEP_DAYS, self.cleanup)
@@ -72,8 +79,10 @@ class LogFrame(tk.Frame):
 
     # -----------------------------------------------------------
     def refresh(self):
-        self._files = sorted(glob.glob(os.path.join(core.LOG_DIR, '*.log')),
-                             reverse=True)
+        # 只列本工具写入的会话日志（core.Logger 固定用 root_*.log），
+        # 与 core.prune_logs 的口径一致，避免误列/误删目录里的其他日志。
+        self._files = sorted(
+            glob.glob(os.path.join(core.LOG_DIR, 'root_*.log')), reverse=True)
         self.listbox.delete(0, 'end')
         for path in self._files:
             self.listbox.insert('end', ' ' + os.path.basename(path))
@@ -89,16 +98,64 @@ class LogFrame(tk.Frame):
             self._show(self._files[idx])
 
     def _set_text(self, content):
+        # 直接设置文本（非从文件读取）时清空来源路径，避免「另存日志」保存旧文件。
+        self._current_path = None
         ui.set_dark_text(self.text, content)
         self.text.see('end')
 
     def _show(self, path):
         try:
-            with open(path, 'r', encoding='utf-8', errors='replace') as f:
-                self._set_text(f.read())
+            with open(path, 'rb') as handle:
+                handle.seek(0, os.SEEK_END)
+                size = handle.tell()
+                handle.seek(max(0, size - VIEW_LIMIT))
+                data = handle.read()
+            text = data.decode('utf-8', errors='replace')
+            if size > VIEW_LIMIT:
+                # 截断点可能落在多字节字符或半行中间：丢掉第一行再展示。
+                text = text.split('\n', 1)[-1]
+                text = ('（日志过大，仅显示末尾 %d KB / 共 %d KB）\n\n'
+                        % (VIEW_LIMIT // 1024, max(1, size // 1024))) + text
+            self._set_text(text)
+            self._current_path = path
             self.lbl_info.configure(text='正在查看：%s' % path)
         except OSError as exc:
             self._set_text('读取失败：%s' % exc)
+
+    def copy_log(self):
+        """复制当前预览内容，便于直接贴到 Issue / 聊天里。"""
+        content = self.text.get('1.0', 'end-1c')
+        if not content.strip():
+            messagebox.showinfo('暂无内容', '请先选择或查看一份日志。')
+            return
+        self.clipboard_clear()
+        self.clipboard_append(content)
+        self.update()
+        self.app.log_out('[日志] 已复制当前预览内容到剪贴板。')
+
+    def save_as(self):
+        """把当前日志另存到用户选择的位置（优先复制原文件，保留完整内容）。"""
+        content = self.text.get('1.0', 'end-1c')
+        if not self._current_path and not content.strip():
+            messagebox.showinfo('暂无内容', '请先选择或查看一份日志。')
+            return
+        target = filedialog.asksaveasfilename(
+            title='另存日志',
+            defaultextension='.log',
+            initialfile='root_log_%s.log' % datetime.datetime.now().strftime('%Y%m%d_%H%M%S'),
+            filetypes=[('日志文件', '*.log'), ('文本文件', '*.txt'), ('所有文件', '*.*')])
+        if not target:
+            return
+        try:
+            if self._current_path:
+                shutil.copyfile(self._current_path, target)
+            else:
+                with open(target, 'w', encoding='utf-8') as handle:
+                    handle.write(content)
+            self.app.log_out('[日志] 已另存到：%s' % target)
+            messagebox.showinfo('保存成功', '已保存到：\n%s' % target)
+        except OSError as exc:
+            messagebox.showerror('保存失败', str(exc))
 
     def load_current(self):
         if hasattr(self.app, 'logger') and os.path.isfile(self.app.logger.path):

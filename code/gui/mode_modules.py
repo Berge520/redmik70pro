@@ -7,7 +7,8 @@ from tkinter import ttk, messagebox
 import core
 import main as ui
 
-STATE_TEXT = {'enabled': '已启用', 'disabled': '已禁用', 'removed': '待删除'}
+# 状态文案由 core 统一提供（备份文本与模块页共用，避免两处措辞漂移）。
+_state_text = core.module_state_label
 
 
 class ModulesFrame(tk.Frame):
@@ -56,7 +57,9 @@ class ModulesFrame(tk.Frame):
         tip.pack(anchor='w', pady=(8, 0))
 
     def on_device_change(self, st):
-        if not st.adb:
+        if not st.adb or self.app.busy:
+            # 设备状态变化时若正有任务在跑，不自动刷新：run_task 会被拒绝并
+            # 弹出「请稍候」，反而打断当前流程。
             return
         cached = self.app.mode_cache.get('modules')
         if cached is not None:
@@ -97,7 +100,7 @@ class ModulesFrame(tk.Frame):
             for folder, name, state in items:
                 app.log_out('  [%s] %s（%s）'
                             % (folder, name or '（无描述信息）',
-                               STATE_TEXT.get(state, state)))
+                               _state_text(state)))
             if not items:
                 app.log_out('未发现任何模块。')
             return items
@@ -133,7 +136,7 @@ class ModulesFrame(tk.Frame):
             tag = state if state in ('disabled', 'removed') else ''
             self.tree.insert('', 'end',
                              values=(folder, name or '（无描述信息）',
-                                     STATE_TEXT.get(state, state)),
+                                     _state_text(state)),
                              tags=(tag,) if tag else ())
         n_dis = sum(1 for _, _, s in items if s == 'disabled')
         self.lbl_count.configure(

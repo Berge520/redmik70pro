@@ -17,6 +17,7 @@ __all__ = [
     'ZYGISK_MODULE',
     'ZYGISK_MODULE_DIR',
     'ZYGISK_NEO_BIN',
+    'ZYGISK_NEO_PROC',
     'ZYGISK_NEO_TMP',
     'ZYGISK_NEO_PROP',
     'ZYGISK_NEXT_BIN',
@@ -28,6 +29,7 @@ __all__ = [
     'ZY_NEXT',
     'ZY_LABEL',
     # 函数
+    'pgrep_self_safe',
     'detect_zygisk',
     'zygisk_monitor_running',
     'zygisk_read_prop',
@@ -64,6 +66,7 @@ ZYGISK_MODULE_DIR = '/data/adb/modules/%s' % ZYGISK_MODULE
 
 # NeoZygisk 专属
 ZYGISK_NEO_BIN = ZYGISK_MODULE_DIR + '/bin/zygisk-ptrace64'
+ZYGISK_NEO_PROC = 'zygisk-ptrace64'                    # monitor 常驻进程名
 ZYGISK_NEO_TMP = '/data/adb/neozygisk'
 ZYGISK_NEO_PROP = ZYGISK_NEO_TMP + '/module.prop'
 
@@ -73,6 +76,17 @@ ZYGISK_NEXT_BIN64 = ZYGISK_MODULE_DIR + '/bin/zygiskd64'
 ZYGISK_NEXT_PROC = 'zn-nsdaemon-zygote'                # 注入后派生的 zygote 守护进程
 
 ZYGISK_MONITOR_LOG = '/data/local/tmp/monitor.log'
+
+
+def pgrep_self_safe(name):
+    """把进程名转成 pgrep 模式，避免命中「执行它的那个 sh」。
+
+    `pgrep -f zygisk-ptrace64` 经 `sh -c` 执行时，父 shell 的命令行里
+    同样含这个串，会被一起命中；某些 ROM / 调用方式下 shell 不会 exec 掉，
+    于是"没运行"被误判成"运行中"。写成 `[z]ygisk-ptrace64`（等价正则）
+    后，自身命令行不再匹配，判定只看真实进程。
+    """
+    return '[%s]%s' % (name[:1], name[1:])
 
 # 探测结果类型
 ZY_NONE = 'none'
@@ -104,11 +118,12 @@ def detect_zygisk(runner):
                  quiet=True, timeout=15).text.strip():
         return ZY_NEXT
     # 2. 常驻进程兜底
-    if runner.shell('pgrep -f zygisk-ptrace64', quiet=True, timeout=15).text.strip():
+    if runner.shell('pgrep -f ' + pgrep_self_safe(ZYGISK_NEO_PROC),
+                    quiet=True, timeout=15).text.strip():
         return ZY_NEO
     # Zygisk Next 注入后会派生 zn-nsdaemon-zygote（未注入时不存在）；
     # zygiskd 管理器进程 comm 名不可见，故再兜一个 exe 软链判定。
-    if runner.shell('pgrep -f %s' % ZYGISK_NEXT_PROC,
+    if runner.shell('pgrep -f %s' % pgrep_self_safe(ZYGISK_NEXT_PROC),
                     quiet=True, timeout=15).text.strip():
         return ZY_NEXT
     if runner.su('for p in /proc/[0-9]*; do '
@@ -132,8 +147,9 @@ def zygisk_monitor_running(runner, kind=None):
     """
     kind = kind or detect_zygisk(runner)
     if kind == ZY_NEO:
-        return bool(runner.shell('pgrep -f zygisk-ptrace64',
-                                 quiet=True, timeout=15).text.strip())
+        return bool(runner.shell(
+            'pgrep -f ' + pgrep_self_safe(ZYGISK_NEO_PROC),
+            quiet=True, timeout=15).text.strip())
     if kind == ZY_NEXT:
         # 管理器进程在 → daemon 已拉起（这是「服务在跑」的可靠判据）。
         if runner.su('for p in /proc/[0-9]*; do '
@@ -142,8 +158,9 @@ def zygisk_monitor_running(runner, kind=None):
                      quiet=True, timeout=20).ok:
             return True
         # 兜底：已注入时必有 zn-nsdaemon-zygote。
-        return bool(runner.shell('pgrep -f %s' % ZYGISK_NEXT_PROC,
-                                 quiet=True, timeout=15).text.strip())
+        return bool(runner.shell(
+            'pgrep -f %s' % pgrep_self_safe(ZYGISK_NEXT_PROC),
+            quiet=True, timeout=15).text.strip())
     return False
 
 
@@ -300,13 +317,14 @@ def zygote64_pid(runner):
     webview_zygote），失败再退回 ps 过滤。
     """
     res = runner.su('pidof zygote64', quiet=True, timeout=15)
-    pid = res.text.strip().split()
-    if pid:
-        return pid[0]
+    pids = [item for item in res.text.split() if item.isdigit()]
+    if pids:
+        return pids[0]
     res = runner.shell(
         "ps -A -o PID,NAME | awk '$2==\"zygote64\"{print $1}'",
         quiet=True, timeout=15)
-    return res.text.strip().split()[0] if res.text.strip() else ''
+    pids = [item for item in res.text.split() if item.isdigit()]
+    return pids[0] if pids else ''
 
 
 def zygote_injected(runner, kind=None):
@@ -337,7 +355,7 @@ def zygote_injected(runner, kind=None):
     return text.isdigit() and int(text) > 0
 
 
-def restart_zygote(runner, service=None):
+def restart_zygote(runner, service=None, should_stop=None):
     """触发 zygote 重建，让 monitor 捕获新 zygote 并注入。
 
     NeoZygisk 的 monitor 以 PTRACE_SEIZE 接管**新出现**的 zygote，故需先
@@ -351,6 +369,7 @@ def restart_zygote(runner, service=None):
     实机 64 位 zygote 名即 zygote64，32 位为 zygote；两者都要杀才能
     触发完整重建（只杀 64 位时 system_server 可能仍挂旧进程）。
     service 参数保留以兼容旧调用，忽略之。
+    should_stop: 可选无参回调，返回 True 时提前结束等待（供 UI 取消）。
     """
     before = zygote64_pid(runner)
     # ⚠️ 不能用 `pkill -f zygote64`：本命令命令行里含 "zygote64" 字样，
@@ -364,13 +383,15 @@ def restart_zygote(runner, service=None):
     if p64:
         pids.append(p64)
     res32 = runner.su('pidof zygote', quiet=True, timeout=15)
-    if res32.text.strip():
-        pids.extend(res32.text.strip().split())
+    pids.extend(item for item in res32.text.split() if item.isdigit())
     if pids:
         runner.su('kill -9 ' + ' '.join(pids), quiet=True, timeout=30)
 
     # 轮询等待新 zygote 出现且 PID 与旧值不同（init 重建通常在数秒内）。
     for _ in range(30):
+        # 先检查取消再等待：用户点「取消」时立即返回，不必再等满 1 秒。
+        if should_stop is not None and should_stop():
+            return False
         time.sleep(1)
         now = zygote64_pid(runner)
         if now and now != before:

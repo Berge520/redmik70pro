@@ -2,7 +2,7 @@
 """模式6：Zygisk 崩溃修复向导"""
 
 import tkinter as tk
-from tkinter import ttk, messagebox
+from tkinter import ttk
 
 import core
 import main as ui
@@ -123,7 +123,8 @@ class ZygiskFrame(ZygiskActivationMixin, tk.Frame):
         self.tree.tag_configure('normal', foreground=ui.C_MUTED)
 
     def on_device_change(self, st):
-        if not st.adb:
+        if not st.adb or self.app.busy:
+            # 有任务在跑时不做自动扫描（否则会被 run_task 拒绝并弹窗打断）。
             return
         cached = self.app.mode_cache.get('zygisk')
         if cached is not None:
@@ -147,23 +148,25 @@ class ZygiskFrame(ZygiskActivationMixin, tk.Frame):
             app.log_out('设备共 %d 个模块，其中可疑 %d 个。' % (len(rows), len(suspects)))
             return rows
 
-        def done(rows):
-            if rows is not None:
-                self._apply_hits(rows)
-                self.app.mode_cache['zygisk'] = list(rows)
+        self.app.run_task(job, on_done=self._finish,
+                          busy_text='正在扫描全部模块...', done_text='扫描完成')
 
-        self.app.run_task(job, on_done=done, busy_text='正在扫描全部模块...',
-                          done_text='扫描完成')
+    def _finish(self, rows):
+        """渲染扫描结果并写入缓存（主线程回调，scan / auto_fix 共用）。"""
+        if rows is None:
+            return
+        self._apply_hits(rows)
+        self.app.mode_cache['zygisk'] = list(rows)
 
     def _collect(self, runner, app=None):
         """遍历全部模块并分类，返回 (rows, suspects)。
 
         rows: [(status, folder, name, reason)]，供表格渲染。
         app 非空时同步输出分类明细到日志。"""
-        folders = core.list_modules(runner)
+        # 显示名走 core 的批量读取，避免每个模块一次 adb 往返。
+        pairs = core.list_module_names(runner)
         rows, suspects, frameworks = [], [], []
-        for folder in folders:
-            name = core.read_module_name(runner, folder)
+        for folder, name in pairs:
             status, reason = classify_module(folder, name)
             rows.append((status, folder, name or '', reason))
             if status == '可疑':
@@ -193,37 +196,36 @@ class ZygiskFrame(ZygiskActivationMixin, tk.Frame):
                 '注意：本操作不会自动卸载模块，卸载仍需你确认后手动执行。\n是否继续？'):
             return
 
-        def done(rows):
-            if rows is not None:
-                self._apply_hits(rows)
-                self.app.mode_cache['zygisk'] = list(rows)
-
-        self.app.run_task(self._work_auto, on_done=done,
+        self.app.run_task(self._work_auto, on_done=self._finish,
                           busy_text='正在提权并扫描...', done_text='一键处理完成')
 
     def _work_auto(self, ctl):
-        exploit_cmd = core.EXPLOIT_CMD
         app = self.app
         r = app.runner
 
         app.log_out('========== Zygisk 修复：自动提权 ==========')
-        ksud = core.find_ksud()
-        if not ksud:
+        if not core.find_ksud():
             app.log_out('[错误] 找不到 ksud 文件。')
             return None
 
         if core.is_root(r):
-            app.log_out('已具备 Root 权限，跳过错位提权。')
+            app.log_out('已具备 Root 权限，跳过提权步骤。')
         else:
-            app.log_out('[步骤1] 推送 ksud...')
-            if not r.run(['adb', 'push', ksud, '/data/local/tmp/'],
-                         quiet=True, timeout=90).ok:
-                app.log_out('[错误] adb push 失败。')
+            # 与模式 2 / 一键流程一致：先确认 mqsas 服务仍存在，
+            # 已被修补的固件直接给出结论，不再白推载荷、白等 3 秒。
+            if not core.mqsas_present(r):
+                app.log_out('[失败] 未发现 miui.mqsas 服务：该固件已修补 MQSAS 接口，'
+                            'ADB 提权不可用。')
+                app.log_out('      请改用模式 3（Fastboot 流程）提权后再回来扫描模块。')
                 return None
-            r.shell('chmod 777 /data/local/tmp/ksud', quiet=True, timeout=20)
+            app.log_out('[步骤1] 推送 ksud...')
+            # chmod 失败不致命：与历史行为一致，继续尝试提权命令。
+            ok, _msg = core.push_ksud(r, log=app.log_out, require_chmod=False)
+            if not ok:
+                return None
 
             app.log_out('[步骤2] 执行漏洞提权...')
-            r.run(['adb', 'shell', exploit_cmd], quiet=True, timeout=40)
+            core.run_exploit(r)
             if _sleep_cancellable(ctl, 3):
                 app.log_out('[已取消] 一键修复被用户中断。')
                 return None
@@ -231,6 +233,7 @@ class ZygiskFrame(ZygiskActivationMixin, tk.Frame):
                 app.log_out('[成功] 已获取 Root。')
             else:
                 app.log_out('[!] 尚未获得 Root，请确认已在安全模式下并已授权调试。')
+                core.log_ksulog(r, app.log_out)
 
         app.log_out('[步骤3] 扫描全部模块...')
         rows, suspects = self._collect(r, app)

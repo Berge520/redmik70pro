@@ -48,7 +48,7 @@
 
 **核心流程（新版 KernelSU，推荐）**：
 
-1. 工具内 **模式 3 · Fastboot 分区提权**，执行 **[1]→[3]**：
+1. 工具内 **模式 3 · Fastboot 参数提权**，执行 **[1]→[3]**：
    *[1] 重启进入 Fastboot → [2] 下发 SELinux 宽松（permissive）参数 → [3] `fastboot continue` 继续启动系统*。
 2. 手机重启完成后，打开手机上的 **KernelSU 管理器**，点击 **「越狱」** 按钮 —— 即可获取本次开机的临时 Root。
 
@@ -97,10 +97,10 @@
 
 ```
 Fastboot: 下发 androidboot.selinux=permissive（临时，不写入分区）
-   └─ 系统以宽容模式启动
+   └─ 系统以宽松模式启动
         └─ KernelSU 管理器点「越狱」
              └─ 经 miui.mqsas.IMQSNative 注入并加载 ksud (late-load)
-                  └─ 本次开机内提供 su 环境（KernelSU Manager 显示「已激活」）
+                  └─ 本次开机内提供 su 环境（KernelSU 管理器 显示「已激活」）
 ```
 
 - **不修改** `/boot` `/system` `/init` → 不影响 OTA、不破坏校验、重启即还原（免解 BL）。
@@ -117,7 +117,7 @@ Fastboot: 下发 androidboot.selinux=permissive（临时，不写入分区）
 |--|--|--|
 | 1 | 设备状态检测（型号 / SDK / Root / KernelSU / Fastboot） | 任意连接 |
 | 2 | ADB 直连漏洞提权 | ADB 已连接 |
-| 3 | Fastboot 分区提权（分步 + 一键） | Fastboot 模式 |
+| 3 | Fastboot 参数提权（分步 + 一键） | Fastboot 模式 |
 | 4 | SELinux 模式切换（Permissive / Enforcing） | ADB + Root，或 Fastboot |
 | 5 | Root 模块管理（查看 / 禁用 / 启用 / 卸载） | ADB + Root |
 | 6 | Zygisk 崩溃修复 + **Zygisk / Xposed 一键激活**（自动识别 NeoZygisk / Zygisk Next） | ADB + Root |
@@ -190,11 +190,14 @@ Fastboot: 下发 androidboot.selinux=permissive（临时，不写入分区）
 |--|--|
 | `adb devices` 显示 `unauthorized` | 手机屏幕确认授权弹窗，勾选「始终允许」 |
 | `fastboot` 不识别设备 | 检查驱动、换 USB 口 / 数据线、关闭手机助手占用；建议以管理员身份运行 |
+| 第 2 步报错 `Invalid Argument, Value must be 1 or 0` | **bootloader 已打补丁**（CVE-2026-24087），该固件无法进入宽松模式；详见 [固件兼容性与失效节点](docs/firmware-compatibility.md) |
 | 注入后 `su` 不可用 | 查看加载日志：`adb pull /sdcard/ksulog.txt`，确认 `ksud` 是否加载成功 |
 | KernelSU 管理器**没有「越狱」按钮** | 属**旧版 KernelSU**：需手动推送 `ksud` 并执行 `service call`（见 [命令行方案](#️-命令行方案旧) 步骤 4~6，或工具模式 3 的「旧版流程」） |
 | KernelSU 显示未加载 | 确认已授予 `shell` root 权限（模式 2 / 管理器内授权） |
 | 重越狱后 Vector「未激活」 | **预期现象**：`late-load` 不触发 `post-fs-data`，用**模式 6「一键激活」**修复；详见 [排查记录](docs/troubleshooting.md) |
 | 卡在 MIUI Logo | 强制重启（电源 + 音量上）；可用 `fastboot reboot` 恢复 |
+| 模式 11 点「进入 EDL」后手机只是重启 | **正常现象**：`adb reboot edl` 返回 0 只表示指令被接受，bootloader 已锁或未获 EDL 授权的机型会忽略它（红米 K70 Pro 实测）；日志会写「本机忽略了 EDL 指令」 |
+| 模式 11 点「进入 Recovery」后进了系统 | 部分固件会忽略 `recovery` 目标（A/B 且无独立 recovery 分区）；真进了 Recovery 时 `adb devices` 只显示 `sideload`、没有 shell，需按手机菜单或 `adb reboot` 退出 |
 | 银行 / 支付 App 无法使用 | 临时 Root 后该类应用通常会检测并拦截，属预期行为 |
 | 重启后失效 | **正常现象**——本次为临时 Root，重启即还原 |
 | 刷了修改系统分区模块 | 可能**变砖**：请通过 fastboot 刷回官方完整固件救砖 |
@@ -268,7 +271,7 @@ fastboot continue
 ```
 
 > ✅ **支持性检测**：执行完这两条后手机开机，打开 **KernelSU 管理器**，
-> **SELinux 状态为「宽容模式」** —— 则代表你的设备**支持**本方案。
+> **SELinux 状态为「宽松模式」** —— 则代表你的设备**支持**本方案。
 >
 > - `androidboot.selinux=permissive` 是临时启动参数，**不写入分区**，重启即恢复 enforcing。
 > - 若 `fastboot continue` 后手机拒绝启动或卡在 Logo，请按住 **电源 + 音量上** 强制重启，或 `fastboot reboot` 回系统。
@@ -316,7 +319,7 @@ adb shell su -c setenforce 1
 
 | 命令 | 作用 |
 |--|--|
-| `setenforce 0` | 打开宽容模式（Permissive） |
+| `setenforce 0` | 打开宽松模式（Permissive） |
 | `setenforce 1` | 打开强制模式（Enforcing） |
 
 #### 7. 安装 Zygisk / Xposed 框架（可选）
@@ -353,7 +356,7 @@ adb shell chmod 777 /data/local/tmp/ksud
 # 4) 注入并加载 ksud
 adb shell service call miui.mqsas.IMQSNative 21 i32 1 s16 "/data/local/tmp/ksud" i32 1 s16 'late-load' s16 '/sdcard/ksulog.txt' i32 60
 
-# 5) 重新打开 KernelSU Manager，给 shell 授权 root
+# 5) 重新打开 KernelSU 管理器，给 shell 授权 root
 
 # 6) 恢复 SELinux 并验证
 adb shell su -c setenforce 1
@@ -382,6 +385,8 @@ adb shell su -c id            # 期望输出 uid=0(root)
 - [docs/kernelsu-auth-and-activation.md](docs/kernelsu-auth-and-activation.md) — KernelSU 手动授权、一键激活时间线与操作坑位（真机实录）
 - [docs/maintenance.md](docs/maintenance.md) — 更新 KernelSU 组件 / Zygisk / Vector 的维护流程
 - [docs/troubleshooting.md](docs/troubleshooting.md) — Vector「未激活」根因与一键恢复方案（含 GUI 框架自动识别说明）
+- [docs/firmware-compatibility.md](docs/firmware-compatibility.md) — 固件兼容性与失效节点（CVE-2026-24087 / MQSAS），含自检命令与回显对照
+- [docs/release-checklist.md](docs/release-checklist.md) — 发版检查清单（版本号、静态检查、构建、发布与抽查）
 - [docs/zygisk-monitor-multi-instance.md](docs/zygisk-monitor-multi-instance.md) — Zygisk monitor 多实例堆积与手动执行 `post-fs-data.sh` 的陷阱
 - [CHANGELOG.md](CHANGELOG.md) — 更新记录
 

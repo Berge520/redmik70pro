@@ -9,7 +9,7 @@
 
 
 --------------------------------------------------------------------
-一、进入 Fastboot 并开启宽容模式（临时，不写分区）
+一、进入 Fastboot 并开启宽松模式（临时，不写分区）
 --------------------------------------------------------------------
 adb reboot bootloader
 fastboot oem set-gpu-preemption 0 androidboot.selinux=permissive
@@ -43,10 +43,10 @@ adb shell service call miui.mqsas.IMQSNative 21 i32 1 s16 "/data/local/tmp/ksud"
 三、SELinux 模式切换
 --------------------------------------------------------------------
 adb shell su -c setenforce 1     # 强制模式 Enforcing（推荐，提权后恢复）
-adb shell su -c setenforce 0     # 宽容模式 Permissive
+adb shell su -c setenforce 0     # 宽松模式 Permissive
 
   说明：setenforce 0 = 宽容(Permissive) / setenforce 1 = 强制(Enforcing)。
-        宽容模式下 Zygisk / Vector 也能正常工作，可按需选择。
+        宽松模式下 Zygisk / Vector 也能正常工作，可按需选择。
 
 
 --------------------------------------------------------------------
@@ -59,6 +59,10 @@ adb shell su -c setenforce 0     # 宽容模式 Permissive
   · fix_neozygisk.sh  —— 仅 NeoZygisk（命令硬编码为 zygisk-ptrace64 monitor）
   · fix_zygisknext.sh —— 仅 Zygisk Next（命令硬编码为 ./bin/zygiskd daemon）
   · fix_lspd.sh       —— fix_neozygisk.sh 的历史别名（逻辑等价，仅供旧文档兼容）
+
+  注：fix_neozygisk.sh / fix_zygisknext.sh / fix_lspd.sh 由 fix_zygisk.sh 生成
+      （仅文件头固定 FORCE_KIND），修改逻辑请改通用版后运行：
+      python code/tools/gen_fix_variants.py
 
   通用版用法（自动识别框架，与 GUI 模式 6 逻辑一致）：
   adb push fix_zygisk.sh /data/local/tmp/
@@ -107,4 +111,5 @@ adb shell su -c id               # 期望输出 uid=0(root)
 
 
 --------------------------------------------------------------------
-注：无线调试配对请使用同目录下的 Connector.cmd。
+注：无线调试配对请使用同目录下的 Connector.cmd
+    （需分别输入「连接端口」与「配对端口」，脚本会自动 pair 后再 connect）。

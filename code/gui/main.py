@@ -8,9 +8,8 @@ import os
 import sys
 import time
 import queue
-import threading
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -21,35 +20,19 @@ APP_TITLE = core.APP_TITLE
 APP_GEOMETRY = '1080x720'
 APP_MIN = (900, 620)
 
-# 配色 —— macOS 桌面风格：浅灰窗口底 + 半透明灰侧栏 + 纯白圆角卡片
-C_BG = '#ececee'          # 窗口背景（macOS 窗口灰）
-C_PANEL = '#ffffff'        # 内容卡片白
-C_SIDE = '#e7e7ea'         # 侧栏（毛玻璃灰）
-C_SIDE_HOVER = '#dcdce1'   # 侧栏悬停
-C_SIDE_ACTIVE = '#007aff'  # 侧栏选中（系统蓝）
-C_TEXT = '#1d1d1f'         # 主文本（苹果近黑）
-C_MUTED = '#86868b'        # 次要文本（苹果灰）
-C_OK = '#34c759'           # 系统绿
-C_WARN = '#ff9f0a'         # 系统橙
-C_ERR = '#ff3b30'          # 系统红
-C_ACCENT = '#007aff'       # 系统蓝（强调色）
-# 派生色：强调色的深浅变体，统一 hover / 高亮 / 浅底
-C_ACCENT_DARK = '#0069d9'
-C_ACCENT_LIGHT = '#e5f0ff'
-C_BORDER = '#d8d8dd'       # 分隔线 / 卡片描边
-C_CARD = '#f5f5f7'         # 卡片内的浅灰填充
+# 日志控件保留的最大行数：超出后裁剪最旧的行，防止长时间运行内存膨胀。
+# 完整日志始终写入 logs/ 下的会话文件，不依赖控件内容。
+LOG_MAX_LINES = 5000
 
-FONT = ('Microsoft YaHei UI', 10)
-FONT_BOLD = ('Microsoft YaHei UI', 10, 'bold')
-FONT_TITLE = ('Microsoft YaHei UI', 15, 'bold')
-FONT_SMALL = ('Microsoft YaHei UI', 9)
-FONT_MONO = ('Microsoft YaHei UI', 9)
+# 配色 —— macOS 桌面风格：浅灰窗口底 + 半透明灰侧栏 + 纯白圆角卡片
+from ui_theme import *  # noqa: F401,F403
+from ui_widgets import *  # noqa: F401,F403
 
 # 侧栏模式定义：(key, 标题, 说明)
 MODES = [
     ('status', '1. 设备状态检测', '型号/版本/Root/SELinux/槽位'),
     ('adb', '2. ADB 直连提权', '依赖设备已开启调试'),
-    ('fastboot', '3. Fastboot 分区提权', '分步或一键流程'),
+    ('fastboot', '3. Fastboot 参数提权', '分步或一键流程'),
     ('selinux', '4. SELinux 模式切换', '宽松 / 强制'),
     ('modules', '5. Root 模块管理', '查看 / 禁用 / 启用 / 卸载模块'),
     ('zygisk', '6. Zygisk 崩溃修复', '应用变砖恢复向导'),
@@ -61,9 +44,15 @@ MODES = [
     ('links', '12. 相关链接', 'GitHub 项目与依赖'),
 ]
 
+# 模式 key → 标题：状态栏用。预先算好，避免每次切换模式都重建一遍字典。
+MODE_TITLES = {key: title for key, title, _desc in MODES}
+
 
 class App(tk.Tk):
     def __init__(self):
+        # 高分屏适配：必须在创建任何 Tk 窗口前声明 DPI 感知，否则 Windows
+        # 会按 96 DPI 渲染再位图拉伸，界面发虚。失败时静默忽略。
+        core.enable_dpi_awareness()
         super().__init__()
         self.title(APP_TITLE)
         self.geometry(APP_GEOMETRY)
@@ -75,10 +64,10 @@ class App(tk.Tk):
 
         self._ui_queue = queue.Queue()
         self._busy = False
+        self._closing = False
         self._current_key = None
         self._frames = {}
         self._last_device_sig = None
-        self._task_started = 0.0
         self._current_task = None
         # 任务代际号：每次发起任务 / 切换模式都会自增。
         # 后台任务在启动时记下当时的代际，回调（on_done/on_error）执行前
@@ -115,18 +104,38 @@ class App(tk.Tk):
 
         self.logger.write('===== 图形界面启动 =====')
         self.logger.write('工具目录：%s' % core.ROOT_DIR)
-        self._run_preflight()
+        # 自检失败会弹模态框：等主窗口画出来再弹，否则弹窗可能落在尚未渲染的
+        # 窗口后面，用户只会看到"程序启动了但没反应"。
+        self.after(300, self._run_preflight)
         self.set_status('正在检测设备...')
-        # 先渲染界面骨架（此时 device 尚为空），检测完成后再触发自动检测。
-        # 关键：不能在这里直接 show_mode 后依赖它自己检测——首次设备扫描是
-        # 异步的，show_mode 时 device 还是空的，会把"未检测到设备"当成结论，
-        # 造成"启动点开始检测没反应、必须手动刷新"的错觉。
-        # 改为：检测完成后由 _apply_devices 统一触发当前模式的 on_device_change。
-        self.show_mode(MODES[0][0])
+        # 先发起首次设备扫描，再渲染模式骨架。
+        # show_mode 会立即回调当前模式的 on_device_change，此时 device 仍为空；
+        # 若扫描尚未开始（_dev_scanning 为 False），状态页会把"还没扫完"误判成
+        # "未检测到设备"，提示用户去点刷新。先置扫描标记即可避免这条假告警；
+        # 扫描完成后由 _apply_devices 统一再触发一次 on_device_change。
+        # 恢复上次的窗口尺寸与模式；损坏或缺失时回落默认值。
+        state = core.load_ui_state()
+        # 位置/尺寸先校验：换显示器或改分辨率后，上次保存的几何可能落在
+        # 屏幕外，直接恢复会出现"程序已启动、但看不到窗口"的假死现象。
+        geometry = core.sanitize_geometry(state.get('geometry'),
+                                          self.winfo_screenwidth(),
+                                          self.winfo_screenheight())
+        if geometry:
+            try:
+                self.geometry(geometry)
+            except tk.TclError:
+                pass
+        keys = [key for key, _title, _desc in MODES]
+        start = state.get('mode')
         self.refresh_devices(initial=True)
+        self.show_mode(start if start in keys else MODES[0][0])
+        self.after(AUTO_REFRESH_MS, self._auto_refresh)
 
     def _run_preflight(self):
         """启动自检：缺少 adb/fastboot/ksud 时明确告知，而不是静默失败。"""
+        if self._closing:
+            # 已被延迟调度：用户在 300ms 内关掉窗口时不再弹任何东西。
+            return
         ok, problems = core.preflight()
         if ok:
             self.logger.write('自检通过：adb / fastboot / ksud 均已就绪。')
@@ -517,31 +526,43 @@ class App(tk.Tk):
         self._ui_queue.put(('out', line))
 
     def _pump_queue(self):
+        # 日志按批次写入：一次 insert 完成整批，避免逐行触发 Tk 重排 + see()。
+        pending = []
+        # 每轮最多处理若干条，避免后台刷出上千行时长时间占住主线程
+        # （剩余条目留到下一轮，顺序不变）。
+        budget = 500
         try:
-            while True:
+            while budget > 0:
+                budget -= 1
                 kind, payload = self._ui_queue.get_nowait()
                 if kind == 'log':
-                    self._append_log(payload, 'info')
+                    pending.append((payload, 'info'))
                 elif kind == 'out':
-                    self._append_log(payload, self._classify(payload))
+                    pending.append((payload, self._classify(payload)))
                 elif kind == 'status':
                     self.lbl_status.configure(text=payload)
                 elif kind == 'busy':
                     on, text = payload
                     self.lbl_busy.configure(text=text if on else '')
                 elif kind == 'devices':
+                    # 先落地已排队的日志，保证"先日志后弹窗"的阅读顺序。
+                    self._append_logs(pending)
+                    pending = []
                     try:
                         self._apply_devices(payload)
                     except Exception as exc:  # noqa: BLE001 - 单个模式处理失败不应阻断队列
-                        self._append_log('设备状态更新失败：%s' % exc, 'err')
+                        pending.append(('设备状态更新失败：%s' % exc, 'err'))
                 elif kind == 'call':
                     # 后台线程请求在主线程执行 UI 操作（Tk 非线程安全）
+                    self._append_logs(pending)
+                    pending = []
                     try:
                         payload()
                     except Exception as exc:  # noqa: BLE001 - 单个回调失败不应中断轮询
-                        self._append_log('界面更新失败：%s' % exc, 'err')
+                        pending.append(('界面更新失败：%s' % exc, 'err'))
         except queue.Empty:
             pass
+        self._append_logs(pending)
         self.after(80, self._pump_queue)
 
     @staticmethod
@@ -558,11 +579,35 @@ class App(tk.Tk):
             return 'err'
         return 'plain'
 
-    def _append_log(self, text, tag):
+    def _append_logs(self, entries):
+        """批量追加日志行。
+
+        - 一次 insert 写完一批，长任务（adb push / 一键流程）下不再逐行
+          触发 Tk 重排，界面明显更顺滑；
+        - 只有用户本来就停在底部时才自动滚到底，向上翻看历史日志不会
+          被新日志强行拽回末尾；
+        - 超过 LOG_MAX_LINES 时裁掉最旧的行，避免长时间运行把内存撑大
+          （磁盘上的完整日志不受影响，可在模式 9 查看）。
+        """
+        if not entries:
+            return
+        at_bottom = self.log_text.yview()[1] >= 0.999
         self.log_text.configure(state='normal')
-        self.log_text.insert('end', text + '\n', tag)
-        self.log_text.see('end')
+        for text, tag in entries:
+            self.log_text.insert('end', text + '\n', tag)
+        self._trim_log()
+        if at_bottom:
+            self.log_text.see('end')
         self.log_text.configure(state='disabled')
+
+    def _trim_log(self):
+        """把日志控件裁剪到 LOG_MAX_LINES 行以内。"""
+        # 注意：Text 末尾总有一个空行，'end-1c' 落在它上面（内容 N 行时行号为
+        # N+1），因此行数要减 1，否则会少算一行、且把空行当成最后一行。
+        total = int(self.log_text.index('end-1c').split('.')[0]) - 1
+        if total <= LOG_MAX_LINES:
+            return
+        self.log_text.delete('1.0', '%d.0' % (total - LOG_MAX_LINES + 1))
 
     def clear_log(self):
         self.log_text.configure(state='normal')
@@ -627,8 +672,27 @@ class App(tk.Tk):
             if on_done is not None:
                 self._ui_queue.put(('call', lambda: on_done(st)))
 
-        self.set_status('正在检测设备...')
-        core.Task(job, on_done=done).start()
+        def fail(exc):
+            # 检测线程异常时也必须复位扫描标记，否则状态页会一直停留在
+            # 「正在检测设备，请稍候…」，且后续自动检测全部被跳过。
+            self._dev_scanning = False
+            self._ui_queue.put(('log', '[设备检测] 出错：%s' % exc))
+
+        if not initial:
+            self.set_status('正在检测设备...')
+        core.Task(job, on_done=done, on_error=fail).start()
+
+    def _auto_refresh(self):
+        """空闲时周期性刷新设备，支持"先开程序、后插手机"。
+
+        任务执行期间（_busy）跳过，避免与 adb push / fastboot 流程抢占；
+        已有扫描在跑时也跳过，防止慢速 adb 下线程堆积。
+        """
+        if self._closing:
+            return
+        if not self._busy and not self._dev_scanning:
+            self.refresh_devices(initial=True)
+        self.after(AUTO_REFRESH_MS, self._auto_refresh)
 
     def _apply_devices(self, st):
         # recovery / sideload 状态（第三方 Recovery）下 adb 仍可用，
@@ -645,7 +709,9 @@ class App(tk.Tk):
 
         # 仅在连接状态真正变化时通知各模式。
         # 否则每次刷新都会触发一轮自动加载，导致任务被"已有任务在执行"挡掉。
-        sig = (st.adb, st.fastboot, st.adb_recovery)
+        # 签名带上序列号：换机或授权状态变化同样算变化，必须作废旧缓存，
+        # 否则状态页 / 模块页会继续显示上一台设备的数据。
+        sig = (tuple(st.adb_devices), tuple(st.fastboot_devices))
         if sig == self._last_device_sig:
             return
         self._last_device_sig = sig
@@ -697,7 +763,7 @@ class App(tk.Tk):
         # 切换模式后自动加载：此前已作废旧任务，这里可安全触发。
         if hasattr(frame, 'on_device_change'):
             frame.on_device_change(self.device)
-        self.set_status('当前模式：%s' % dict((k, t) for k, t, _ in MODES)[key])
+        self.set_status('当前模式：%s' % MODE_TITLES[key])
 
     def _create_frame(self, key):
         import mode_status
@@ -732,7 +798,8 @@ class App(tk.Tk):
     # -----------------------------------------------------------
     #  任务执行封装
     # -----------------------------------------------------------
-    def run_task(self, fn, on_done=None, busy_text='正在执行...', done_text='完成'):
+    def run_task(self, fn, on_done=None, busy_text='正在执行...', done_text='完成',
+                 on_error=None):
         """在后台执行 fn(ctl)，期间禁用模式切换。
 
         on_done / on_error 会被调度回主线程执行，因此回调里可以安全
@@ -740,10 +807,14 @@ class App(tk.Tk):
 
         注意：任务结束时用户可能已切换到别的模式，原模式的控件已被
         destroy。回调实现需自行确认控件存活（参考各模式的 _alive()）。
+
+        返回是否已受理：已有任务在执行时返回 False（并弹窗提示），此时
+        on_done / on_error 都不会被调用——调用方若要在此之前禁用按钮，
+        必须以本返回值为准，否则按钮会永远停在禁用状态。
         """
         if self._busy:
             messagebox.showwarning('请稍候', '已有任务正在执行，请等待完成。')
-            return
+            return False
 
         # 记录本任务的代际：切换模式或再次发起任务会自增代际，
         # 使本任务迟到的回调失效。
@@ -751,16 +822,12 @@ class App(tk.Tk):
         gen = self._generation
 
         self._busy = True
-        self._task_started = time.time()
-        # 每次任务使用独立的计时基准，避免与 refresh_devices 等并发任务
-        # 共用 self._task_started 导致耗时显示错误。
-        started = self._task_started
+        # 计时基准随任务走：与 refresh_devices 等并发任务互不干扰，
+        # 耗时显示始终对应本次任务。
+        started = time.time()
         self.set_status(busy_text)
         self.set_busy_indicator(True)
         self._set_cancel_state(True)
-
-        def wrapper(ctl):
-            return fn(ctl)
 
         def done(result):
             def apply():
@@ -769,6 +836,11 @@ class App(tk.Tk):
                 if gen != self._generation:
                     return
                 self._busy = False
+                # 任务结束后立刻解除全局取消判据：否则被取消过的任务会把
+                # cancel_check 永久留在 True，之后所有轮询（refresh_devices、
+                # SDK 读取等）的 adb 命令都会被误杀，表现为"设备突然检测不到"。
+                self._current_task = None
+                self.runner.cancel_check = None
                 self.set_busy_indicator(False)
                 self._set_cancel_state(False)
                 self.set_status('%s（耗时 %.1f 秒）'
@@ -782,19 +854,26 @@ class App(tk.Tk):
                 if gen != self._generation:
                     return
                 self._busy = False
+                self._current_task = None
+                self.runner.cancel_check = None
                 self.set_busy_indicator(False)
                 self._set_cancel_state(False)
                 self.set_status('执行出错')
                 self.log('执行出错：%s' % exc)
+                # 供调用方恢复被禁用的入口（如一键流程按钮），必须在弹窗前
+                # 执行，避免用户关掉弹窗后仍看到入口处于不可用状态。
+                if on_error is not None:
+                    on_error(exc)
                 messagebox.showerror(
                     '执行出错',
                     '%s\n\n详细信息已写入实时日志，可通过模式 9 查看。' % exc)
             self._ui_queue.put(('call', apply))
 
-        self._current_task = core.Task(wrapper, on_done=done, on_error=err)
+        self._current_task = core.Task(fn, on_done=done, on_error=err)
         # 让所有经 runner 执行的命令默认响应取消：轮询当前任务的 cancelled 标志。
         self.runner.cancel_check = lambda: self._current_task is not None and self._current_task.cancelled
         self._current_task.start()
+        return True
 
     def cancel_task(self):
         """请求中断当前任务。
@@ -842,6 +921,14 @@ class App(tk.Tk):
             messagebox.showwarning('提权未完成', msg)
             self.logger.write('提权未完成：%s' % msg)
 
+    def _save_ui_state(self):
+        """退出前保存窗口尺寸与当前模式，下次启动直接恢复。"""
+        try:
+            core.save_ui_state({'geometry': self.geometry(),
+                                'mode': self._current_key})
+        except Exception:
+            pass
+
     def _quit_process(self):
         """彻底退出当前进程，避免留下无窗口的僵尸实例。
 
@@ -853,6 +940,8 @@ class App(tk.Tk):
         这里先清除单实例登记（让新实例能立刻接管），再销窗口，
         最后用 os._exit(0) 强制结束进程（不触发 atexit / 非守护线程 join）。
         """
+        self._closing = True
+        self._save_ui_state()
         try:
             import single_instance
             single_instance.clear_registry()
@@ -871,6 +960,8 @@ class App(tk.Tk):
         if self._busy:
             if not messagebox.askyesno('确认退出', '仍有任务在执行，确定要退出吗？'):
                 return
+        self._closing = True
+        self._save_ui_state()
         self.logger.write('用户关闭程序')
         # 退出前收尾：单文件 exe 退出时 PyInstaller 要删除临时解包目录
         # （%TEMP%\_MEIxxxxxx），而常驻的 adb server 会占用从该目录加载的
@@ -904,316 +995,3 @@ class App(tk.Tk):
 # ---------------------------------------------------------------
 #  公共 UI 工具（供各模式模块复用）
 # ---------------------------------------------------------------
-def panel(parent, title=None):
-    """创建一个白色卡片面板。"""
-    if title:
-        lf = ttk.Labelframe(parent, text=' %s ' % title, padding=12)
-        lf.pack(fill='both', expand=True)
-        return lf
-    fr = tk.Frame(parent, bg=C_PANEL, highlightbackground=C_BORDER,
-                  highlightthickness=1)
-    fr.pack(fill='both', expand=True)
-    return fr
-
-
-def header(parent, title, subtitle=''):
-    """面板标题区：左侧强调竖条 + 标题 + 副标题 + 底部细分割线。"""
-    box = tk.Frame(parent, bg=C_PANEL)
-    box.pack(fill='x', pady=(0, 12))
-
-    line = tk.Frame(box, bg=C_PANEL)
-    line.pack(anchor='w', fill='x')
-    tk.Frame(line, bg=C_ACCENT, width=4, height=22).pack(side='left', pady=(1, 0))
-    ttk.Label(line, text=title, style='Title.TLabel').pack(side='left', padx=(8, 0))
-    if subtitle:
-        ttk.Label(box, text=subtitle, style='Muted.TLabel',
-                  wraplength=720, justify='left').pack(anchor='w', pady=(4, 0))
-    tk.Frame(box, bg=C_BORDER, height=1).pack(fill='x', pady=(10, 0))
-    return box
-
-
-def adapt_note(parent, text='仅适配红米 K70 Pro，其他机型请勿使用该功能。'):
-    """机型适配横幅：橙色边框 + 标签，用于标注仅 K70 Pro 可用的功能。"""
-    row, body = card(parent, accent=C_WARN, fill=C_CARD, pad=(10, 7))
-    row.pack(fill='x', pady=(0, 10))
-    tk.Label(body, text='! 机型适配', bg=C_CARD, fg=C_WARN,
-             font=FONT_BOLD).pack(side='left')
-    tk.Label(body, text=text, bg=C_CARD, fg=C_MUTED, font=FONT_SMALL,
-             wraplength=640, justify='left').pack(side='left', padx=(8, 0))
-    return row
-
-
-def button(parent, text, command, accent=False):
-    btn = ttk.Button(parent, text=text, command=command,
-                     style='Accent.TButton' if accent else 'TButton')
-    btn.pack(side='left', padx=(0, 8), pady=4)
-    return btn
-
-
-def section(parent, title, hint=''):
-    """分区标题：小色块 + 标题 + 可选说明，用于同一面板内的逻辑分组。"""
-    row = tk.Frame(parent, bg=C_PANEL)
-    row.pack(fill='x', pady=(10, 6))
-    tk.Frame(row, bg=C_ACCENT, width=3, height=14).pack(side='left')
-    tk.Label(row, text=title, bg=C_PANEL, fg=C_TEXT,
-             font=FONT_BOLD).pack(side='left', padx=(7, 0))
-    if hint:
-        tk.Label(row, text=hint, bg=C_PANEL, fg=C_MUTED,
-                 font=FONT_SMALL).pack(side='left', padx=(8, 0))
-    return row
-
-
-def badge(parent, text, color=C_ACCENT, bg=None):
-    """小圆角徽章：用于状态、标签、类型等。返回 Label。"""
-    lbl = tk.Label(parent, text=text, fg=color, bg=bg or C_PANEL,
-                   font=('Microsoft YaHei UI', 8, 'bold'), padx=7, pady=1,
-                   highlightbackground=color, highlightthickness=1)
-    return lbl
-
-
-def dot(parent, color, text='', bg=None, font=None):
-    """状态圆点 + 说明文字，返回 (容器, 圆点 Label, 文字 Label)。"""
-    frame = tk.Frame(parent, bg=bg or C_PANEL)
-    d = tk.Label(frame, text='●', fg=color, bg=bg or C_PANEL,
-                 font=('Microsoft YaHei UI', 8))
-    d.pack(side='left')
-    t = tk.Label(frame, text=text, fg=C_TEXT, bg=bg or C_PANEL,
-                 font=font or FONT)
-    t.pack(side='left', padx=(5, 0))
-    return frame, d, t
-
-
-def card(parent, accent=None, fill=C_PANEL, pad=(12, 10)):
-    """圆角感卡片容器：细边框 + 可选左侧强调色条。返回可放置内容的 Frame。"""
-    outer = tk.Frame(parent, bg=fill, highlightbackground=C_BORDER,
-                     highlightthickness=1)
-    if accent:
-        tk.Frame(outer, bg=accent, width=3).pack(side='left', fill='y')
-    inner = tk.Frame(outer, bg=fill)
-    inner.pack(side='left', fill='both', expand=True,
-               padx=pad[0], pady=pad[1])
-    return outer, inner
-
-
-def stat(parent, label, value='—', color=C_TEXT, bg=C_CARD):
-    """统计小卡：上方说明 + 下方数值。返回可更新数值的 Label。"""
-    box = tk.Frame(parent, bg=bg, highlightbackground=C_BORDER,
-                   highlightthickness=1)
-    tk.Label(box, text=label, bg=bg, fg=C_MUTED,
-             font=FONT_SMALL, anchor='w').pack(fill='x', padx=12, pady=(9, 0))
-    val = tk.Label(box, text=value, bg=bg, fg=color, font=FONT_BOLD, anchor='w')
-    val.pack(fill='x', padx=12, pady=(1, 9))
-    return box, val
-
-
-def collapsible(parent, title, expanded=False, hint=''):
-    """创建一个可折叠区域，返回内部容器 Frame。
-
-    - title：折叠标题（点击标题栏切换展开/收起）
-    - expanded：初始是否展开，默认折叠
-    - hint：标题右侧的浅色说明文字
-    - 返回值为内容容器，调用方直接往里面 pack 控件即可。
-    """
-    head = tk.Frame(parent, bg='#f5f5f7', cursor='hand2',
-                    highlightbackground=C_BORDER, highlightthickness=1)
-    head.pack(fill='x', pady=(8, 0))
-
-    # 左侧强调色条，增强可点击感知
-    bar = tk.Frame(head, bg=C_ACCENT, width=3)
-    bar.pack(side='left', fill='y')
-
-    arrow = tk.Label(head, text='▼' if expanded else '▶', bg='#f5f5f7',
-                     fg=C_ACCENT, font=('Microsoft YaHei UI', 9))
-    arrow.pack(side='left', padx=(10, 4), pady=7)
-    lbl = tk.Label(head, text=title, bg='#f5f5f7', fg=C_TEXT,
-                   font=FONT_BOLD, anchor='w')
-    lbl.pack(side='left', pady=7)
-    if hint:
-        tk.Label(head, text=hint, bg='#f5f5f7', fg=C_MUTED,
-                 font=FONT_SMALL, anchor='w').pack(
-            side='left', padx=(8, 0), pady=7)
-
-    hover_widgets = (head, arrow, lbl, bar)
-
-    def _set_head_bg(color):
-        for w in (head, arrow, lbl):
-            w.configure(bg=color)
-
-    def _on_enter(_e=None):
-        _set_head_bg('#ebebf0')
-
-    def _on_leave(_e=None):
-        _set_head_bg('#f5f5f7')
-
-    body = tk.Frame(parent, bg=C_PANEL)
-    body._collapsed = not expanded
-
-    def toggle(_e=None):
-        if body._collapsed:
-            # 展开：插回 head 之后，保持控件顺序
-            body.pack(fill='x', after=head)
-            body._collapsed = False
-            arrow.configure(text='▼')
-        else:
-            body.pack_forget()
-            body._collapsed = True
-            arrow.configure(text='▶')
-
-    for w in hover_widgets:
-        w.bind('<Button-1>', toggle)
-        w.bind('<Enter>', _on_enter)
-        w.bind('<Leave>', _on_leave)
-
-    if expanded:
-        body.pack(fill='x', after=head)
-    return body
-
-
-def widget_alive(widget):
-    """控件是否仍存活。
-
-    后台任务结束时用户可能已切换模式，原模式的控件已被 destroy。
-    此时访问会抛 TclError: invalid command name，必须先判断存活。
-    """
-    try:
-        return widget is not None and bool(widget.winfo_exists())
-    except tk.TclError:
-        return False
-
-
-def require_adb(app, silent=False):
-    """需要 ADB 前置检查，返回 True 表示可用。
-
-    recovery / sideload 状态（第三方 Recovery）下 adb 命令仍可用，一并放行。
-    """
-    st = app.device
-    if st.adb or st.adb_recovery:
-        return True
-    if not silent:
-        if st.adb_devices:
-            states = '、'.join('%s(%s)' % (sn, s) for sn, s in st.adb_devices)
-            messagebox.showwarning(
-                '设备未就绪',
-                '已检测到设备但尚未就绪：%s\n\n'
-                '请在手机上点击「允许 USB 调试」后重试。' % states)
-        else:
-            messagebox.showwarning('未连接设备',
-                                   '未检测到 ADB 设备。\n请连接手机、开启 USB 调试并授权后重试。')
-    return False
-
-
-def require_root(runner, silent=False):
-    """探测 Root；不可用时提示。返回 True 表示已获取 Root。
-
-    注意：探测必须在后台线程做（adb get-state 最长阻塞 15 秒），
-    故本函数只应在 run_task 的 job 内调用，不要在主线程直接调用。
-    """
-    if core.is_root(runner):
-        return True
-    if not silent:
-        messagebox.showwarning('未获取 Root',
-                               '当前未获取 Root 权限。\n请先执行模式 2 或模式 3 完成提权。')
-    return False
-
-
-def confirm(title, message, parent=None):
-    """统一的二次确认弹窗；返回 True 表示用户确认。
-
-    各模式大量使用 messagebox.askyesno，集中封装便于统一文案风格
-    （如需统一"危险操作"红色图标或默认按钮，只改此处）。
-    """
-    return bool(messagebox.askyesno(title, message, parent=parent))
-
-
-def dark_text(parent, mono=True, height=None, hscroll=False):
-    """构建深色只读文本预览区（日志 / 备份预览共用）。
-
-    返回 (外框, Text)。外框已含竖向滚动条；hscroll=True 时再附加横向滚动条。
-    Text 处于 disabled 状态，写入需先置 normal（见 set_dark_text）。
-    """
-    box = tk.Frame(parent, bg='#1c1c1e', highlightbackground='#2c2c2e',
-                   highlightthickness=1)
-    kw = {}
-    if height:
-        kw['height'] = height
-    text = tk.Text(box, bg='#1c1c1e', fg='#e5e5ea',
-                   font=FONT_MONO if mono else FONT,
-                   bd=0, wrap='none', state='disabled', padx=10, pady=8,
-                   selectbackground='#0a84ff', **kw)
-    vs = ttk.Scrollbar(box, orient='vertical', command=text.yview)
-    text.configure(yscrollcommand=vs.set)
-    vs.pack(side='right', fill='y')
-    if hscroll:
-        hs = ttk.Scrollbar(box, orient='horizontal', command=text.xview)
-        text.configure(xscrollcommand=hs.set)
-        hs.pack(side='bottom', fill='x')
-    text.pack(side='left', fill='both', expand=True)
-    return box, text
-
-
-def set_dark_text(text, content):
-    """向 dark_text 创建的只读 Text 写入内容（临时切回 normal 再置回 disabled）。"""
-    text.configure(state='normal')
-    text.delete('1.0', 'end')
-    if content:
-        text.insert('end', content)
-    text.configure(state='disabled')
-
-
-def ops(parent, *buttons):
-    """构建一排「操作」按钮，返回统一的启用/禁用控制器。
-
-    buttons 为 (按钮, 变体名) 二元组序列；变体名可取 'danger'（危险操作，
-    红色样式）、'primary'（主操作，强调样式）、'plain'（默认，普通样式）。
-    返回 set_enabled(**flags)：按变体名批量启用，未列出的变体保持禁用。
-    例如 ops(bar, (btn_disable, 'danger'), (btn_enable, 'plain'))
-    之后调用 ctl.set_enabled(danger=True) 即只亮起危险按钮。
-    """
-    style_of = {'danger': 'Danger.TButton', 'primary': 'Accent.TButton',
-                'plain': 'TButton'}
-    made = []
-    for btn, variant in buttons:
-        btn.configure(style=style_of.get(variant, 'TButton'))
-        btn.pack(side='left', padx=(0, 8), pady=4)
-        btn.state(['disabled'])
-        made.append((variant, btn))
-
-    def set_enabled(**flags):
-        for variant, btn in made:
-            btn.state(['!disabled'] if flags.get(variant) else ['disabled'])
-
-    return set_enabled
-
-
-def tree3(parent, columns, headers, widths, height=None, style=None,
-          stretch=None, select=None):
-    """构建带竖向滚动条的多列 Treeview（表头 + 列宽/对齐 + 滚轮）。
-
-    columns：列 id 序列；headers：表头文字序列（与 columns 等长）；
-    widths：(列宽, 最小宽, 对齐) 三元组序列，"对齐" 取 'w'/'center'/'e'；
-    stretch：各列是否吸收剩余空间，None 表示除末列外均不拉伸（末列拉伸）；
-    select：选中回调，传入后自动绑定 <<TreeviewSelect>>。
-    返回 (外框, Treeview)。外框已含竖向滚动条，调用方 pack 外框即可。
-    """
-    n = len(columns)
-    if stretch is None:
-        stretch = [i == n - 1 for i in range(n)]
-    kw = {}
-    if height:
-        kw['height'] = height
-    if style:
-        kw['style'] = style
-    box = tk.Frame(parent, bg=C_PANEL)
-    tree = ttk.Treeview(box, columns=columns, show='headings', **kw)
-    for i, col in enumerate(columns):
-        w, minw, anchor = widths[i]
-        tree.heading(col, text=headers[i])
-        tree.column(col, width=w, minwidth=minw, anchor=anchor,
-                    stretch=bool(stretch[i]))
-    vs = ttk.Scrollbar(box, orient='vertical', command=tree.yview)
-    tree.configure(yscrollcommand=vs.set)
-    vs.pack(side='right', fill='y')
-    tree.pack(side='left', fill='both', expand=True)
-    if select:
-        tree.bind('<<TreeviewSelect>>', select)
-    return box, tree

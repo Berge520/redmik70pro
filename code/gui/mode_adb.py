@@ -3,7 +3,7 @@
 
 import time
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, simpledialog
 
 import core
 import main as ui
@@ -53,7 +53,7 @@ class AdbFrame(tk.Frame):
             '3. service call miui.mqsas.IMQSNative ... late-load',
             '4. 验证 su 是否生效，并读取 /sdcard/ksulog.txt',
             '',
-            '若提权成功，请打开 KernelSU Manager 确认状态。',
+            '若提权成功，请打开 KernelSU 管理器 确认状态。',
             '若失败（Android 14+ 常见），请改用模式 3 的 Fastboot 流程。',
         ]
         for s in steps:
@@ -61,21 +61,38 @@ class AdbFrame(tk.Frame):
                      font=ui.FONT_MONO, anchor='w').pack(anchor='w')
 
     def on_device_change(self, st):
-        self.lbl_dev.configure(
-            text='设备状态：ADB 已连接' if st.adb else '设备状态：ADB 未连接',
-            foreground=ui.C_OK if st.adb else ui.C_ERR)
         if st.adb:
-            self._load_sdk()
+            self.lbl_dev.configure(text='设备状态：ADB 已连接', foreground=ui.C_OK)
+        elif st.adb_recovery:
+            # Recovery 下 adb 可用，但 mqsas 服务不存在，提权无意义。
+            self.lbl_dev.configure(text='设备状态：ADB 已连接（Recovery，请重启到系统后再提权）',
+                                   foreground=ui.C_WARN)
         else:
+            self.lbl_dev.configure(text='设备状态：ADB 未连接', foreground=ui.C_ERR)
+        if st.adb and not self.app.busy:
+            # 有任务在跑时不读机型：避免与用户操作抢占 Runner，也避免
+            # 日志里插入与当前流程无关的机型行。
+            self._load_sdk()
+        elif not st.adb:
             self.lbl_sdk.configure(text='')
 
     def _load_sdk(self):
+        # 设备状态每次变化都会触发本函数；正在读取时不重复排队，
+        # 否则连续插拔/授权会产生多组并行的 adb 调用（Runner 串行执行，
+        # 后续几组只是白白排队，还会让日志出现重复机型行）。
+        if getattr(self, '_sdk_loading', False):
+            return
+        self._sdk_loading = True
+
         def job(_ctl):
-            return (core.getprop(self.app.runner, 'ro.build.version.sdk'),
-                    core.k70_adapter(self.app.runner))
+            r = self.app.runner
+            base = core.build_baseline(r)
+            desc = ' / '.join(v for v in (base['model'], base['device']) if v) or '未知机型'
+            return base['sdk'], desc, core.match_k70(desc), core.firmware_note(base)
 
         def done(data):
-            sdk, (k70, model) = data
+            self._sdk_loading = False
+            sdk, desc, k70, (firmware, tag) = data
             # on_done 在后台线程执行，必须经 ui_call 调度回主线程再改控件
             def apply():
                 if not ui.widget_alive(self.lbl_sdk):
@@ -87,14 +104,21 @@ class AdbFrame(tk.Frame):
                 else:
                     self.lbl_sdk.configure(text='SDK 版本：读取失败')
                 if k70:
-                    self.app.log_out('[机型] 已识别：%s，属于红米 K70 Pro。' % model)
+                    self.app.log_out('[机型] 已识别：%s，属于红米 K70 Pro。' % desc)
                 else:
                     self.app.log_out('[警告] 当前机型为 %s，不是红米 K70 Pro。'
                                      '本工具的提权功能未在该机型验证，'
-                                     '请勿执行，否则可能导致手机无法开机。' % model)
+                                     '请勿执行，否则可能导致手机无法开机。' % desc)
+                if tag:
+                    self.app.log_out('[固件评估] %s' % firmware)
             self.app.ui_call(apply)
 
-        core.Task(job, on_done=done).start()
+        def fail(exc):
+            # 读取失败也要复位标记，否则 SDK 行会永远停在"检测中"。
+            self._sdk_loading = False
+            self.app.log_out('[警告] 读取机型 / SDK 失败：%s' % exc)
+
+        core.Task(job, on_done=done, on_error=fail).start()
 
     # -----------------------------------------------------------
     def _require(self):
@@ -125,11 +149,18 @@ class AdbFrame(tk.Frame):
 
         app.log_out('========== ADB 直连漏洞提权 ==========')
 
+        app.log_out('[预检] 检查 MIUI/HyperOS 的 mqsas 服务接口...')
+        if not core.mqsas_present(r):
+            app.log_out('[失败] 未发现 miui.mqsas 服务：该固件已修补 MQSAS 接口')
+            app.log_out('      （HyperOS 3.0.304+ 起），ADB 提权不可用，已跳过载荷推送。')
+            return False
+        app.log_out('[预检] MQSAS 服务存在，继续。')
+
         if not self._push(app):
             return False
 
         app.log_out('[步骤3] 执行 service call 漏洞...')
-        res = r.run(['adb', 'shell', EXPLOIT_CMD], quiet=True, timeout=40)
+        res = core.run_exploit(r)
         if not res.ok:
             app.log_out('[错误] service call 命令执行失败，漏洞利用可能未触发。')
             return False
@@ -140,35 +171,17 @@ class AdbFrame(tk.Frame):
         app.log_out('[步骤4] 验证 Root 状态...')
         if core.is_root(r):
             app.log_out('[成功] Root 已获取，su 命令生效。')
-            app.log_out('请打开 KernelSU Manager 查看模块状态。')
+            app.log_out('请打开 KernelSU 管理器 查看模块状态。')
         else:
             app.log_out('[!] 提权命令已发送，但尚未获得 Root。')
-            logres = r.shell('cat /sdcard/ksulog.txt', quiet=True, timeout=15)
-            if logres.lines:
-                app.log_out('---------- /sdcard/ksulog.txt ----------')
-                for line in logres.lines[-25:]:
-                    app.log_out(line)
-                app.log_out('----------------------------------------')
+            core.log_ksulog(r, app.log_out)
             app.log_out('若设备上的漏洞已不可用，请改用模式 3（Fastboot 流程）。')
         return True
 
     def _push(self, app):
-        r = app.runner
-        ksud = core.find_ksud()
-        if not ksud:
-            app.log_out('[错误] 工具目录（或 tools/）下找不到 ksud 文件。')
-            return False
-        app.log_out('[步骤1] 推送 ksud 到 /data/local/tmp/ ...')
-        if not r.run(['adb', 'push', ksud, '/data/local/tmp/'],
-                     quiet=True, timeout=90).ok:
-            app.log_out('[错误] adb push 失败，请检查 USB 连接是否稳定。')
-            return False
-        app.log_out('[步骤2] 赋予执行权限...')
-        if not r.shell('chmod 777 /data/local/tmp/ksud', quiet=True, timeout=20).ok:
-            app.log_out('[错误] chmod 失败，请确认调试授权正常。')
-            return False
-        app.log_out('[成功] ksud 已推送并授权。')
-        return True
+        app.log_out('[步骤1] 推送 ksud 到 /data/local/tmp/ 并赋权...')
+        ok, _msg = core.push_ksud(app.runner, log=app.log_out)
+        return ok
 
     def do_push_only(self):
         if not self._require():

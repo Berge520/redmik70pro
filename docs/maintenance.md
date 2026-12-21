@@ -45,7 +45,7 @@
 └───────────────────────────────────────────────────────────────┘
                               │
 ┌─── 阶段 B · 越狱(激活临时 Root)───────────────────────────────┐
-│   ③ 进 fastboot · 开启宽容模式(临时参数)                      │
+│   ③ 进 fastboot · 开启宽松模式(临时参数)                      │
 │   ④ 进系统 → 打开管理器 → 点击越狱 → 显示「越狱模式」(已激活)   │
 └───────────────────────────────────────────────────────────────┘
                               │
@@ -73,7 +73,7 @@
 | **Zygisk Next** | [LSPosed Developers/ZygiskNext](https://github.com/Dr-TSNG/ZygiskNext)（仓库早期由 Dr-TSNG 维护）：独立 Zygisk 实现，入口 `bin/zygiskd`(软链→`zygiskd64`)，启动 `./bin/zygiskd daemon`、状态 `./bin/zygiskd status`。**无** `zn-daemon` 进程，注入后派生 `zn-nsdaemon-zygote`。**与 NeoZygisk 模块 id 同为 `zygisksu`** |
 | **Vector** | [JingMatrix/Vector](https://github.com/JingMatrix/Vector)：**LSPosed 的现代复刻框架**，以 **Zygisk 模块**形式运行 |
 | **越狱** | 本方案中指**临时 Root 激活**：fastboot 宽容 + `ksud` 注入后，管理器识别到 su 环境即「越狱成功」；**仅本次开机有效** |
-| **宽容模式** | SELinux `permissive` **临时启动参数**，不写入分区，重启自动恢复 enforcing |
+| **宽松模式** | SELinux `permissive` **临时启动参数**，不写入分区，重启自动恢复 enforcing |
 | **软重启** | 只重启 zygote/系统框架，**不重启内核**，临时 Root(ksud)**保留**；⚠️ **严禁完整重启** |
 
 > [!CAUTION]
@@ -148,7 +148,7 @@
 
 ## 🔓 阶段 B · 越狱(步骤 ③–④)
 
-### ③ 进入 fastboot · 开启宽容模式(临时)
+### ③ 进入 fastboot · 开启宽松模式(临时)
 
 电脑 cmd 执行：
 
@@ -164,7 +164,7 @@ fastboot continue
 ```
 
 > [!NOTE]
-> 宽容模式是**临时启动参数**：不写入任何分区，重启即恢复强制模式。
+> 宽松模式是**临时启动参数**：不写入任何分区，重启即恢复强制模式。
 > 若 `fastboot continue` 后卡 Logo：按住 **电源 + 音量上** 强制重启，或 `fastboot reboot`。
 
 ### ④ 进系统 → 打开管理器 → 点击越狱(激活临时 Root)
@@ -194,7 +194,7 @@ adb shell su -c id     # 期望输出 uid=0(root)
 
 > [!WARNING]
 > **越狱成功后不要完整重启！** 否则临时 Root 失效，须重走 ③~④。
-> (可选)按 README 建议恢复强制模式：`adb shell su -c setenforce 1` — 宽容模式下 Zygisk / Vector 也能正常工作。
+> (可选)按 README 建议恢复强制模式：`adb shell su -c setenforce 1` — 宽松模式下 Zygisk / Vector 也能正常工作。
 
 ---
 
@@ -331,7 +331,7 @@ pgrep -f zn-nsdaemon-zygote                      # 注入后派生的 zygote 守
 
 | 本文步骤 | GUI 对应 | 说明 |
 |--|--|--|
-| ③④ 越狱(推送 `ksud` + 注入) | **模式 3** Fastboot 分区提权 → 一键流程 | 自动完成"进 Fastboot → 宽容 → 推送 → 注入" |
+| ③④ 越狱(推送 `ksud` + 注入) | **模式 3** Fastboot 参数提权 → 一键流程 | 自动完成"进 Fastboot → 宽容 → 推送 → 注入" |
 | ① 更新 `ksud` | 替换 `code/tools/ksud` 后重新运行 | GUI 会自动定位新文件 |
 | ⑥⑨ 软重启 | **模式 11** 重启控制 →「软重启」 | ⚠️ 不要点「完整重启」 |
 | ⑦⑩ Zygisk / Vector 状态 | **模式 6** Zygisk 崩溃修复 | 含状态检查、修复向导与「一键激活」(自动识别 NeoZygisk / Zygisk Next，补启动注入服务 + 重启双 zygote) |

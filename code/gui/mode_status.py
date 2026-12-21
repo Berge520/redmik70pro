@@ -2,10 +2,11 @@
 """模式1：设备状态检测"""
 
 import tkinter as tk
-from tkinter import ttk
+from tkinter import messagebox
 
 import core
 import main as ui
+import status_report
 
 
 class StatusFrame(tk.Frame):
@@ -25,6 +26,7 @@ class StatusFrame(tk.Frame):
         bar.pack(fill='x', pady=(0, 4))
         ui.button(bar, '开始检测', self.start, accent=True)
         ui.button(bar, '刷新设备连接', self.refresh_all)
+        ui.button(bar, '复制设备信息', self.copy_summary)
 
         # 结果表：前两列固定宽度（不拉伸），最后一列吸收剩余空间。
         # 若全部拉伸，Tk 会按比例拉伸并插入多余空白列，导致错位。
@@ -82,6 +84,10 @@ class StatusFrame(tk.Frame):
 
     # -----------------------------------------------------------
     def start(self, silent=False):
+        if silent and self.app.busy:
+            # 自动触发的检测给正在执行的任务让路：否则 run_task 会弹出
+            # 「已有任务正在执行」，在用户操作过程中打断他。
+            return
         if not self.app.device.any:
             if silent:
                 # 自动触发时不弹窗。若此时设备扫描仍在进行（启动阶段常见），
@@ -114,72 +120,53 @@ class StatusFrame(tk.Frame):
         if rows:
             self.app.mode_cache['status'] = list(rows)
 
+    def copy_summary(self):
+        """把当前检测结果复制为纯文本，便于贴到 Issue / 聊天里排查。"""
+        rows = self.app.mode_cache.get('status')
+        if not rows:
+            messagebox.showinfo('暂无数据', '请先点「开始检测」，再复制设备信息。')
+            return
+        lines = status_report.summary_lines(rows)
+        self.clipboard_clear()
+        self.clipboard_append('\n'.join(lines))
+        self.update()
+        self.app.log_out('[提示] 已复制设备信息到剪贴板（%d 行）。' % len(lines))
+
     def _work(self, ctl):
         """在后台线程收集检测结果，返回行列表，不触碰任何控件。"""
         r = self.app.runner
         st = self.app.device
         rows = []
 
+        def emit(lines):
+            for line in lines:
+                self.app.log_out(line)
+
         if st.adb:
             self.app.log_out('========== [ADB 设备信息] ==========')
-            model = core.getprop(r, 'ro.product.model')
-            release = core.getprop(r, 'ro.build.version.release')
-            sdk = core.getprop(r, 'ro.build.version.sdk')
-            slot = core.getprop(r, 'ro.boot.slot_suffix')
-            selinux = r.shell('getenforce', quiet=True, timeout=15).first().strip()
-
-            self.app.log_out('型号：%s' % (model or '未知'))
-            self.app.log_out('Android 版本：%s' % (release or '未知'))
-            self.app.log_out('SDK 版本：%s' % (sdk or '未知'))
-            self.app.log_out('当前活动槽：%s' % (slot or '（非 A/B 分区设备）'))
-            self.app.log_out('SELinux：%s' % (selinux or '未知'))
-
-            rows.append(('设备型号', model or '未知', '', ''))
-            rows.append(('Android 版本', release or '未知', '', ''))
-            rows.append(('SDK 版本', sdk or '未知', '', ''))
-            if slot:
-                rows.append(('当前活动槽', slot, 'A/B 分区设备的活动槽位', 'ok'))
-            else:
-                rows.append(('当前活动槽', '非 A/B 设备',
-                             '未读取到 ro.boot.slot_suffix', ''))
-            is_perm = selinux.lower() == 'permissive'
-            rows.append(('SELinux 状态', selinux or '未知',
-                         'Permissive 表示宽松模式，Enforcing 为强制模式',
-                         'warn' if is_perm else ('ok' if selinux else '')))
-
-            # Root（多方式探测，并附明细）
-            self.app.log_out('---------- Root 状态探测 ----------')
-            status, method, tag, detail = core.probe_root(r)
-            rows.append(('Root 状态', status, method, tag))
-            self.app.log_out('Root 状态：%s（%s）' % (status, method))
-            for name, result, hit in detail:
-                rows.append(('　└ 探测方式：%s' % name,
-                             '命中' if hit else '未命中',
-                             result, 'ok' if hit else ''))
-                self.app.log_out('  [%s] %s：%s' % ('命中' if hit else '未命中', name, result))
-
-            # KernelSU（多方式探测，并附明细）
-            self.app.log_out('---------- KernelSU 探测 ----------')
-            kstatus, kmethod, ktag, kdetail = core.probe_ksu(r)
-            rows.append(('KernelSU', kstatus, kmethod, ktag))
-            self.app.log_out('KernelSU：%s（%s）' % (kstatus, kmethod))
-            for name, result, hit in kdetail:
-                rows.append(('　└ 探测方式：%s' % name,
-                             '命中' if hit else '未命中',
-                             result, 'ok' if hit else ''))
-                self.app.log_out('  [%s] %s：%s' % ('命中' if hit else '未命中', name, result))
+            baseline = core.build_baseline(r)
+            slot = baseline.get('slot', '')
+            adb_ver, fb_ver = core.tool_versions(r)
+            # Root 与 KernelSU 共用同一份设备读取结果：`ls /sys/module/`、
+            # `test -x /data/adb/ksud`、`getenforce` 都只跑一次。
+            facts = core.ProbeFacts(r)
+            selinux = facts.selinux
+            root = core.probe_root(r, facts)
+            ksu = core.probe_ksu(r, facts)
+            # 行与日志的映射统一放在 status_report（纯函数，有单测覆盖）。
+            rows, logs = status_report.adb_section(
+                baseline, slot, selinux, adb_ver, fb_ver, root, ksu)
+            emit(logs)
         else:
-            if st.adb_devices:
-                states = '、'.join('%s(%s)' % (sn, s) for sn, s in st.adb_devices)
-                rows.append(('ADB', '设备未就绪', '%s；请在手机上允许 USB 调试' % states, 'bad'))
-                self.app.log_out('[ADB] 检测到设备但未就绪：%s' % states)
-            else:
-                rows.append(('ADB', '未连接', '请连接手机并开启 USB 调试', 'bad'))
-                self.app.log_out('[ADB] 未连接')
+            rows, logs = status_report.not_ready_section(st.adb_devices)
+            emit(logs)
 
         if st.fastboot:
             self.app.log_out('========== [Fastboot 设备信息] ==========')
-            rows.extend(self._probe_fastboot(r))
+            res = r.run(['fastboot', 'getvar', 'all'], quiet=True, timeout=30)
+            part_rows, logs = status_report.fastboot_section(res.lines)
+            rows.extend(part_rows)
+            emit(logs)
         else:
             rows.append(('Fastboot', '未连接', '', 'bad'))
 
@@ -187,41 +174,4 @@ class StatusFrame(tk.Frame):
             self.app.log_out('[提示] %s' % st.describe())
 
         self.app.log_out('===================================')
-        return rows
-
-    def _probe_fastboot(self, r):
-        """探测 Fastboot 信息，返回行列表（后台线程，不触碰控件）。"""
-        rows = []
-        res = r.run(['fastboot', 'getvar', 'all'], quiet=True, timeout=30)
-        wanted = {
-            'product': '产品型号',
-            'unlocked': '解锁状态',
-            'current-slot': '当前槽位',
-            'secure': '安全启动',
-        }
-        found = {}
-        for line in res.lines:
-            if ':' not in line:
-                continue
-            key, _, val = line.partition(':')
-            key = key.strip().lower()
-            # fastboot 每行形如 "(bootloader) product:manet"，前缀带空格，
-            # 剥掉 "(xxx)" 后必须再 strip 一次，否则会得到 "(bootloader) product"
-            # 这种带前缀的键，永远匹配不上 wanted。
-            if ')' in key:
-                key = key.rsplit(')', 1)[-1].strip()
-            if key in wanted:
-                found[key] = val.strip()
-
-        if not found:
-            rows.append(('Fastboot 信息', '读取失败',
-                         '请确认设备处于 Fastboot 模式且驱动正常', 'bad'))
-            self.app.log_out('[Fastboot] getvar 未返回预期字段，请检查驱动。')
-            return rows
-
-        for key, label in wanted.items():
-            val = found.get(key, '')
-            if val:
-                rows.append((label, val, '', ''))
-                self.app.log_out('%s：%s' % (label, val))
         return rows

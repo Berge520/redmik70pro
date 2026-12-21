@@ -22,11 +22,16 @@ __all__ = [
     'VECTOR_MODULE_DIR',
     'XP_VECTOR_CLI_PATHS',
     'XP_LOG_DIR',
+    'VECTORD_PATTERN',
+    'XP_ORIG_CONF',
+    'XP_ORIG_LIST',
+    'XP_ORIG_DISABLED',
     # 校验函数
     'valid_xposed_id',
     'valid_scope_target',
     # 函数
     'detect_xposed',
+    'xposed_original_lists',
     'xposed_fd_attached',
     'xposed_module_list',
     'xposed_hook_evidence',
@@ -58,6 +63,13 @@ XP_VECTOR_CLI_PATHS = (
     VECTOR_MODULE_DIR + '/cli',
     XP_CLI[XP_VECTOR],
 )
+
+# 原始 Xposed 的模块清单与停用清单（都是每行一个模块标识）。
+# disabled 文件记录被停用的模块，读取模块列表时必须一并解析，
+# 否则已停用的模块会被误显示为「启用」。
+XP_ORIG_CONF = '/data/data/de.robv.android.xposed.installer/conf'
+XP_ORIG_LIST = XP_ORIG_CONF + '/modules.list'
+XP_ORIG_DISABLED = XP_ORIG_CONF + '/disabled'
 
 
 # Xposed 模块标识：包名（含点）或模块目录名，允许字母/数字/下划线/连字符/点，
@@ -122,6 +134,11 @@ def xposed_fd_attached(runner, cli):
 # Vector / LSPosed 的框架日志目录（cli log cat 读取的就是这里的 modules_*.log）。
 XP_LOG_DIR = '/data/adb/lspd/log'
 
+# pgrep 模式用 `[v]ectord` 而不是 `vectord`：命令经 `sh -c` 执行时，
+# 父 shell 的命令行也含 "vectord"，会被一起命中导致误判（详见
+# xposed_vectord_running 的说明）。
+VECTORD_PATTERN = '[v]ectord'
+
 
 def xposed_module_list(runner, cli):
     """列出 Vector / LSPosed 已注册模块：返回 [(包名, 状态), ...]。
@@ -147,6 +164,27 @@ def xposed_module_list(runner, cli):
         status = parts[-1] if len(parts) >= 2 else 'enabled'
         rows.append((token, status))
     return rows
+
+
+def xposed_original_lists(runner):
+    """读取原始 Xposed 的 modules.list 与 disabled，返回 (启用集合, 停用集合)。
+
+    两个文件都是每行一个模块标识；`disabled` 记录被停用的模块。
+    读不到的文件按空集合处理。只保留通过白名单校验的标识——这些值随后
+    会被拼进以 root 执行的命令，必须与模块列表使用同一套校验规则。
+    """
+    def read(path):
+        tokens = set()
+        res = runner.su('cat ' + path, quiet=True, timeout=20)
+        if not res.ok:
+            return tokens
+        for line in res.lines:
+            parts = line.split()
+            if parts and valid_xposed_id(parts[0]):
+                tokens.add(parts[0])
+        return tokens
+
+    return read(XP_ORIG_LIST), read(XP_ORIG_DISABLED)
 
 
 def xposed_hook_evidence(runner, cli):
@@ -263,5 +301,10 @@ def xposed_scope_remove(runner, cli, module_id, target):
 
 
 def xposed_vectord_running(runner):
-    """Vector 守护进程 vectord 是否在运行（框架活着的最粗判据）。"""
-    return runner.su('pgrep -f vectord', quiet=True, timeout=15).ok
+    """Vector 守护进程 vectord 是否在运行（框架活着的最粗判据）。
+
+    pgrep 模式写成 `[v]ectord`：命令经 `sh -c` 执行时，父 shell 的命令行
+    同样含 "vectord"，会被一起命中，把"未运行"误判成"运行中"。
+    """
+    return runner.su('pgrep -f %s' % VECTORD_PATTERN,
+                     quiet=True, timeout=15).ok
