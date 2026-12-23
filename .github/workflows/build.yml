@@ -31,6 +31,8 @@ jobs:
     runs-on: windows-latest
     # PR 只验证 APK，exe 打包与 Release 都在非 PR 时做（PR 无写权限）
     if: github.event_name != 'pull_request'
+    # 脚本静态检查先过，再打包 / 发 Release，避免脚本有问题时仍然出包
+    needs: shellcheck
     steps:
       - name: 检出源码
         uses: actions/checkout@v5
@@ -137,16 +139,12 @@ jobs:
 
             > 旧方案为可选的历史用法；日常使用请优先选择图形工具 `RootTool.exe`。
 
-  # 改动 APK 源码的 PR：只跑 APK 构建，无需 Windows 与 Python 环境
-  apk:
+  # 脚本静态检查：PR 与 tag 都会跑（放在独立 job，发布时也能拦住脚本问题）
+  shellcheck:
     runs-on: ubuntu-latest
-    if: github.event_name == 'pull_request'
     steps:
       - name: 检出源码
         uses: actions/checkout@v5
-
-      - name: 单元测试（纯函数，无需真机）
-        run: python3 -m unittest discover -s tests -v
 
       - name: Shell 语法检查（bash -n + shellcheck）
         run: |
@@ -157,6 +155,17 @@ jobs:
           shellcheck --version
           shellcheck -S warning -f gcc \
             code/tools/*.sh code/apk/src/main/assets/fix.sh code/apk/build.sh
+
+  # 改动 APK 源码的 PR：只跑 APK 构建，无需 Windows 与 Python 环境
+  apk:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@v5
+
+      - name: 单元测试（纯函数，无需真机）
+        run: python3 -m unittest discover -s tests -v
 
       - name: 安装 JDK 17
         uses: actions/setup-java@v5
