@@ -570,24 +570,43 @@ class DeviceState:
 _MDNS_SUFFIX = '._adb-tls-connect._tcp'
 
 
+def _is_network_serial(sn):
+    """adb devices 里的网络 transport 条目：mDNS 名，或 ip:port（adb tcpip / connect）。"""
+    return (sn.startswith('adb-') or sn.endswith(_MDNS_SUFFIX)
+            or ':' in sn)
+
+
+def _network_host(sn):
+    """网络条目的主机部分：ip:port 取 ip；mDNS 名取不到 IP，返回 ''。"""
+    if ':' in sn and not sn.endswith(_MDNS_SUFFIX):
+        return sn.rsplit(':', 1)[0]
+    return ''
+
+
 def pick_adb_serial(st):
     """从 DeviceState 里挑出唯一可操作的目标序列号，挑不出返回 ''。
 
-    同一台手机同时开着 USB 调试与无线调试时，adb devices 会列出两条：
-    一条 USB 序列号、一条 adb-<序列号>-xxx._adb-tls-connect._tcp。
-    规则：USB 条目恰好一条就用它（忽略并存的无线条目）；没有 USB 条目时
-    只有一条无线条目才用；出现两台及以上真机时返回 ''，交上层提示用户，
-    避免自动选中错误的手机执行重启 / 刷写。
+    同一台手机可能同时出现多条 transport：USB 序列号、无线调试 mDNS 条目
+    （adb-<序列号>-xxx._adb-tls-connect._tcp）、tcpip 的 ip:port（adb tcpip /
+    adb connect）。规则：
+      · USB 条目恰好一条 → 用它（忽略并存的网络条目）；
+      · USB 条目多于一条 → 多台真机，返回 ''；
+      · 只有网络条目：仅一条 → 用它；多条 ip:port 且同 IP → 视为同一台取第一条；
+        其余情况（多 IP / 无法确认）→ 返回 ''，交上层提示用户。
     """
     alive = [(sn, s.lower()) for sn, s in st.adb_devices
              if s.lower() in ('device', 'recovery', 'sideload')]
-    usb = [sn for sn, _ in alive
-           if not sn.startswith('adb-') and not sn.endswith(_MDNS_SUFFIX)]
+    usb = [sn for sn, _ in alive if not _is_network_serial(sn)]
     if len(usb) == 1:
         return usb[0]
     if len(usb) > 1:
         return ''
-    return alive[0][0] if len(alive) == 1 else ''
+    if len(alive) == 1:
+        return alive[0][0]
+    hosts = {_network_host(sn) for sn, _ in alive}
+    if len(hosts) == 1 and '' not in hosts:
+        return alive[0][0]
+    return ''
 
 
 def adb_multi(st):

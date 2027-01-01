@@ -4,6 +4,18 @@
 
 ---
 
+## Unreleased
+
+### 修复
+
+- **`ip:port` 形式的网络 transport 被当成第二台真机**：`adb tcpip` / `adb connect`
+  产生的 `ip:port` 条目既不是 USB 序列号也不带 mDNS 后缀，`pick_adb_serial` 会把它
+  算作第二台设备，导致同一台手机（USB + tcpip + 无线调试三条并存）被误判为「多台设备」
+  而拒绝操作。现把 `ip:port` 也归为网络条目：USB 唯一时仍选 USB；只有网络条目时
+  同 IP 多条取第一条，多 IP 才判多台。
+
+---
+
 ## v0.0.6
 
 本轮聚焦多设备与机型安全：修复同一台手机 USB + 无线调试并存时 adb 报

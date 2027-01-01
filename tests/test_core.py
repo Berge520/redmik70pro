@@ -663,6 +663,25 @@ class PickAdbSerialTest(unittest.TestCase):
         st = self._st([('a234db9', 'recovery')])
         self.assertEqual(core.pick_adb_serial(st), 'a234db9')
 
+    def test_usb_plus_tcpip_plus_mdns_prefers_usb(self):
+        # 同一台手机：USB + adb tcpip 的 ip:port + 无线调试 mDNS，三条并存
+        st = self._st([('a234db9', 'device'),
+                       ('192.168.2.147:5555', 'device'),
+                       ('adb-a234db9-Ui3n8o._adb-tls-connect._tcp', 'device')])
+        self.assertEqual(core.pick_adb_serial(st), 'a234db9')
+        self.assertFalse(core.adb_multi(st))
+
+    def test_only_tcpip_same_host_returns_first(self):
+        st = self._st([('192.168.2.147:5555', 'device'),
+                       ('192.168.2.147:5556', 'device')])
+        self.assertEqual(core.pick_adb_serial(st), '192.168.2.147:5555')
+
+    def test_tcpip_different_hosts_returns_empty(self):
+        st = self._st([('192.168.2.147:5555', 'device'),
+                       ('192.168.2.99:5555', 'device')])
+        self.assertEqual(core.pick_adb_serial(st), '')
+        self.assertTrue(core.adb_multi(st))
+
 
 class AdbMultiTest(unittest.TestCase):
     """多台真机（无法自动去重）要给出明确提示，而不是静默放行。"""
