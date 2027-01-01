@@ -4,7 +4,10 @@
 
 ---
 
-## Unreleased
+## v0.0.7
+
+本轮修复 `adb tcpip` / `adb connect` 产生的 `ip:port` 条目被误判为第二台真机的问题
+（同一台手机 USB + tcpip + 无线调试三条 transport 并存时拒绝操作）；单测 184 例。
 
 ### 修复
 
