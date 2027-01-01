@@ -600,6 +600,41 @@ class InjectSerialTest(unittest.TestCase):
         self.assertEqual(seen[1], ['adb', 'devices'])
 
 
+class RunnerSuQuoteTest(unittest.TestCase):
+    """su -c 的复合命令必须整体作为一个参数，否则设备端 shell 会按 ; 拆坏。"""
+
+    def _capture(self):
+        r = core.Runner()
+        seen = []
+        r._run_once = lambda args, timeout, quiet, cancel_check: (
+            seen.append(args) or core.CmdResult(0, []))
+        return r, seen
+
+    def test_simple_command_quoted(self):
+        r, seen = self._capture()
+        r.su('id')
+        self.assertEqual(seen[0], ['adb', 'shell', 'su', '-c', "'id'"])
+
+    def test_complex_command_single_arg(self):
+        r, seen = self._capture()
+        cmd = ("for d in /data/adb/modules/*; do n=$(grep -m1 '^name=' "
+               "\"$d/module.prop\"); echo \"$n\"; done")
+        r.su(cmd)
+        self.assertEqual(seen[0][:4], ['adb', 'shell', 'su', '-c'])
+        self.assertEqual(len(seen[0]), 5)
+        quoted = seen[0][4]
+        self.assertTrue(quoted.startswith("'") and quoted.endswith("'"))
+        # 还原 POSIX 单引号转义后应等于原命令
+        self.assertEqual(quoted[1:-1].replace("'\\''", "'"), cmd)
+
+    def test_serial_injected_before_shell(self):
+        r, seen = self._capture()
+        r.serial = 'a234db9'
+        r.su('id')
+        self.assertEqual(seen[0][:5],
+                         ['adb', '-s', 'a234db9', 'shell', 'su'])
+
+
 class PickAdbSerialTest(unittest.TestCase):
     def _st(self, devices):
         st = core.DeviceState()

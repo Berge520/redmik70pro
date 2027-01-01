@@ -495,8 +495,16 @@ class Runner:
         return self.run(['adb', 'shell', cmd], **kw)
 
     def su(self, cmd, **kw):
-        """以 root 执行 adb shell su -c <cmd>。"""
-        return self.run(['adb', 'shell', 'su', '-c', cmd], **kw)
+        """以 root 执行 adb shell su -c <cmd>。
+
+        整个 cmd 必须作为一个参数交给 su：adb shell 会把多个参数用空格拼成
+        一条命令发到设备端，设备端 shell 再按 ; && 管道拆分——复合命令
+        （for 循环、grep ...; [ $? ]、|| echo 等）会被拆坏，报
+        "syntax error: unexpected 'do'" 或丢掉参数（cat 读 stdin 无输出）。
+        这里统一用单引号包裹，内部单引号按 POSIX 规则转义为 '\\''。
+        """
+        quoted = "'" + cmd.replace("'", "'\\''") + "'"
+        return self.run(['adb', 'shell', 'su', '-c', quoted], **kw)
 
 
 # ---------------------------------------------------------------

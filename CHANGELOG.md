@@ -28,6 +28,13 @@
   步骤 6 区分「非小米 / 红米机型」与「固件已修补」。
 - **无设备时错误文本被当成机型**：`k70_adapter` 在无设备时会把
   `error: no devices/emulators found` 当机型描述；现按退出码过滤，读不到统一回落「未知机型」。
+- **`su -c` 复合命令被设备端 shell 拆坏**：`Runner.su` 直接把命令作为 `su -c`
+  的独立参数传给 `adb shell`，设备端 shell 会按 `;` 拆分，模块名批量读取的
+  `for ... do ... done` 报 `syntax error: unexpected 'do'`、`cat module.prop` 丢参数无输出；
+  现统一用单引号包裹并转义内部单引号，整体作为一个参数交给 `su`。
+- **安全模式标记检查权限不足**：`check_marker` / 写入验证 / 退出检查用 `shell` 用户
+  执行 `test -f /data/adb/...`，而 `/data/adb` 为 root 700，恒判「不存在」；
+  现改用 `su` 执行，与写入 / 删除保持同一权限。
 
 ### 新增
 

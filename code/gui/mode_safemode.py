@@ -90,7 +90,7 @@ class SafeModeFrame(tk.Frame):
             r = self.app.runner
             found = []
             for path in SAFE_MARKERS:
-                if r.shell('test -f ' + path, quiet=True, timeout=15).ok:
+                if r.su('test -f ' + path, quiet=True, timeout=15).ok:
                     found.append(path)
             return found
 
@@ -137,7 +137,7 @@ class SafeModeFrame(tk.Frame):
                 app.log_out('尝试写入 %s ...' % path)
                 r.su('mkdir -p ' + folder, quiet=True, timeout=20)
                 r.su('touch ' + path, quiet=True, timeout=20)
-                if r.shell('test -f ' + path, quiet=True, timeout=15).ok:
+                if r.su('test -f ' + path, quiet=True, timeout=15).ok:
                     if path == OFFICIAL_MARKER:
                         app.log_out('[成功] 安全模式标记已写入：%s' % path)
                         app.log_out('请重启手机，重启后问题模块将不会加载。')
@@ -191,9 +191,9 @@ class SafeModeFrame(tk.Frame):
 
             removed = 0
             for path in SAFE_MARKERS:
-                if r.shell('test -f ' + path, quiet=True, timeout=15).ok:
+                if r.su('test -f ' + path, quiet=True, timeout=15).ok:
                     r.su('rm -f ' + path, quiet=True, timeout=20)
-                    if not r.shell('test -f ' + path, quiet=True, timeout=15).ok:
+                    if not r.su('test -f ' + path, quiet=True, timeout=15).ok:
                         app.log_out('[成功] 已删除 %s' % path)
                         removed += 1
                     else:
