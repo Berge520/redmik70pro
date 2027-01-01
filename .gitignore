@@ -42,3 +42,6 @@ code/apk/debug.keystore
 
 # 排查用的临时文件（截图、采样脚本/日志等），用完即删，不入库
 .tmp/
+
+# 本地 AI 工作区记忆（个人环境数据，不入库）
+.workbuddy-ai/

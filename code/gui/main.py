@@ -127,6 +127,9 @@ class App(tk.Tk):
                 pass
         keys = [key for key, _title, _desc in MODES]
         start = state.get('mode')
+        # Fastboot 去向判定超时可调（模式 11 里修改），非法值回落默认。
+        self.fastboot_timeout = core.clamp_fastboot_timeout(
+            state.get('fastboot_timeout'))
         self.refresh_devices(initial=True)
         self.show_mode(start if start in keys else MODES[0][0])
         self.after(AUTO_REFRESH_MS, self._auto_refresh)
@@ -695,9 +698,22 @@ class App(tk.Tk):
         self.after(AUTO_REFRESH_MS, self._auto_refresh)
 
     def _apply_devices(self, st):
+        # 绑定目标序列号：同一台手机同时开 USB 与无线调试时，adb 会列出两条
+        # transport，所有设备级命令必须带 -s，否则报 more than one device。
+        # 多台真机（pick 返回 ''）时置 None，由各操作自己的前置检查提示用户。
+        if st.adb_usable:
+            self.runner.serial = core.pick_adb_serial(st) or None
+        elif st.fastboot and st.fastboot_devices:
+            self.runner.serial = st.fastboot_devices[0]
+        else:
+            self.runner.serial = None
         # recovery / sideload 状态（第三方 Recovery）下 adb 仍可用，
         # 指示灯用不同文案与配色区分，避免用户误以为"未连接"。
-        if st.adb:
+        if st.adb and core.adb_multi(st):
+            # 多台真机无法自动去重：serial 已置 None，其他模式操作会报
+            # more than one device，这里用橙色指示灯明确提示。
+            self.lbl_adb.configure(text='● ADB 已连接（多台设备）', fg=C_WARN)
+        elif st.adb:
             self.lbl_adb.configure(text='● ADB 已连接', fg=C_OK)
         elif st.adb_recovery:
             self.lbl_adb.configure(text='● ADB 已连接（Recovery）', fg=C_WARN)
@@ -717,6 +733,10 @@ class App(tk.Tk):
         self._last_device_sig = sig
         # 连接状态变化后，之前的检测结果可能已失效
         self.mode_cache.clear()
+        # 多台真机只在状态变化时提示一次，避免每 5 秒刷新都刷屏。
+        if st.adb and core.adb_multi(st):
+            self.log_out('[提示] 检测到多台 ADB 设备：%s；请断开多余设备（或关闭无线调试）后再操作。'
+                         % '、'.join('%s(%s)' % (sn, s) for sn, s in st.adb_devices))
 
         frame = self._frames.get(self._current_key)
         if frame is not None and hasattr(frame, 'on_device_change'):
@@ -922,12 +942,31 @@ class App(tk.Tk):
             self.logger.write('提权未完成：%s' % msg)
 
     def _save_ui_state(self):
-        """退出前保存窗口尺寸与当前模式，下次启动直接恢复。"""
+        """退出前保存窗口尺寸、当前模式与可调超时，下次启动直接恢复。"""
         try:
-            core.save_ui_state({'geometry': self.geometry(),
-                                'mode': self._current_key})
+            core.save_ui_state({
+                'geometry': self.geometry(),
+                'mode': self._current_key,
+                'fastboot_timeout': getattr(self, 'fastboot_timeout',
+                                            core.FASTBOOT_WAIT_TIMEOUT),
+            })
         except Exception:
             pass
+
+    def set_fastboot_timeout(self, value):
+        """设置 Fastboot 去向判定超时（秒）并立即持久化，返回落地的有效值。
+
+        由模式 11 的「Fastboot 去向判定超时」输入框调用：越界夹到
+        FASTBOOT_TIMEOUT_MIN~MAX，非法输入回落当前有效值。
+        """
+        current = getattr(self, 'fastboot_timeout', core.FASTBOOT_WAIT_TIMEOUT)
+        try:
+            parsed = int(float(value))
+        except (TypeError, ValueError, OverflowError):
+            parsed = current
+        self.fastboot_timeout = core.clamp_fastboot_timeout(parsed)
+        self._save_ui_state()
+        return self.fastboot_timeout
 
     def _quit_process(self):
         """彻底退出当前进程，避免留下无窗口的僵尸实例。

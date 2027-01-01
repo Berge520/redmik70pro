@@ -263,7 +263,8 @@ python gui\roottool.pyw
   是主推路径。新版 KernelSU 只需执行到 **[3] 继续启动系统**，随后在
   **KernelSU 管理器点「越狱」**即可；不确定时可直接点「★ 一键完整流程」。
   仅在**旧版 KernelSU**（管理器无「越狱」按钮）时，才需继续展开下方「旧版流程」
-  手动推送 `ksud` 并执行 `service call`。
+  手动推送 `ksud` 并执行 `service call`。旧版流程依赖 MIUI / HyperOS 的
+  `miui.mqsas` 服务漏洞，**仅在红米 K70 Pro 上验证**，其他品牌 / 机型请勿执行。
 
 > 无论走哪条，成功后请打开手机上的 **KernelSU 管理器**确认为「已激活」。
 
@@ -316,6 +317,24 @@ python gui\roottool.pyw
 - 模式 7 的安全模式标记写入（不可撤销）；
 - 模式 10 的作用域移除（使该模块不再注入目标 App）；
 - 模式 11 的各类重启 / 关机。
+
+### 6.8 重启控制与 Fastboot 去向判定（模式 11）
+
+「进入 Fastboot」下发 `adb reboot bootloader` 后，工具会轮询 `fastboot devices`
+确认设备是否**真的**进了 Fastboot，并在日志给出结论：
+
+| 日志结论 | 含义 / 处理 |
+|----------|-------------|
+| `[成功] 已确认进入 Fastboot` | 设备已在 Fastboot，可到模式 3 继续 |
+| `[提示] 设备已以 ADB 身份回到系统` | bootloader 忽略了该指令并重启回系统 |
+| `[提示] 未检测到 Fastboot 设备` | 超时未见 Fastboot：检查 fastboot 驱动 / 数据线，或稍候到模式 3 手动确认 |
+
+- 判定超时可在模式 11 底部「Fastboot 去向判定超时（秒）」调整，范围 **5~60 秒**，
+  默认 **20 秒**，保存在 `ui-state.json` 的 `fastboot_timeout` 字段；
+  设备回到系统后会立即判定，不必等满超时。
+- 同一台手机同时开着 USB 调试与无线调试（`adb devices` 出现两条）时，工具会自动绑定
+  USB 序列号并给所有 adb / fastboot 命令带上 `-s`；若检测到**两台及以上真机**，
+  会提示先断开多余设备再操作。
 
 ---
 

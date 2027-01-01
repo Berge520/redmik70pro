@@ -4,6 +4,49 @@
 
 ---
 
+## Unreleased
+
+本轮聚焦多设备与机型安全：修复同一台手机 USB + 无线调试并存时 adb 报
+`more than one device/emulator` 导致重启 / 操作全部失败的问题；为模式 11
+「进入 Fastboot」补上去向判定与可调超时；为模式 3 旧版 KernelSU 流程补机型标注
+与单步二次确认；同步 README 说明。单测增至 178 例。
+
+### 修复
+
+- **多设备下 adb 全部失败**：同一台手机同时开 USB 调试与无线调试时，adb 会列出两条
+  transport，任何不带 `-s` 的命令都会报 `more than one device/emulator`（模式 11
+  「进入 Fastboot」实测三次全失败）。`Runner` 新增 `serial`，设备级命令自动注入 `-s`
+  （host 级子命令如 `devices` / `start-server` 不注入）；`pick_adb_serial()` 对同一台
+  手机的 USB + 无线条目去重，检测到两台及以上真机时返回空并由前置检查提示。
+- **adb server 启动提示被当成设备**：`_parse_adb_devices` 会把 `* daemon not running...`
+  解析成 `('*', 'daemon')` 设备条目，导致无设备时误报「检测到设备但未就绪」；现跳过 `*` 开头的行。
+- **重启指令失败原因被吞**：`_reboot_cmd` 失败时原始回显（`more than one device` /
+  `unauthorized`）只进会话日志；现把首行透出到界面。
+- **模式 3 旧版流程缺少机型标注**：旧版 KernelSU 流程（步骤 4~7）依赖 MIUI / HyperOS 的
+  `miui.mqsas` 服务漏洞，仅在红米 K70 Pro 验证，但折叠区没有任何机型提示；现补
+  「仅红米 K70 Pro」横幅与说明，步骤 2 / 5 / 6 对非 K70 与读不到机型都先二次确认，
+  步骤 6 区分「非小米 / 红米机型」与「固件已修补」。
+- **无设备时错误文本被当成机型**：`k70_adapter` 在无设备时会把
+  `error: no devices/emulators found` 当机型描述；现按退出码过滤，读不到统一回落「未知机型」。
+
+### 新增
+
+- **模式 11「进入 Fastboot」去向判定**：下发 `adb reboot bootloader` 后轮询
+  `fastboot devices` 确认是否真的进入 Fastboot（`FASTBOOT_ENTERED` /
+  `BACK_TO_ADB` / `NOT_ENTERED` / `CANCELLED`）；设备回到系统立即判定，不必等满超时。
+- **判定超时可调**：模式 11 底部「Fastboot 去向判定超时」Spinbox（5~60 秒，默认 20），
+  持久化到 `ui-state.json` 的 `fastboot_timeout`；`core.clamp_fastboot_timeout` 校验非法值。
+- **多台真机全局提示**：`DeviceState.describe()` 与顶部 ADB 指示灯显示「多台设备」，
+  状态变化时日志提示一次；`core.adb_multi()` 判定。
+- **`core.model_probe()`**：一次探测拿全机型 / MIUI / mqsas，供模式 3 单步防护使用。
+
+### 文档
+
+- `code/README.md` 新增 6.8「重启控制与 Fastboot 去向判定（模式 11）」；6.3 补旧版流程
+  仅红米 K70 Pro 的说明；根 README FAQ 补 Fastboot 判定超时条目。
+
+---
+
 ## v0.0.5
 
 本轮聚焦正确性、可维护性与工程化：修复机型判定、任务取消、设备缓存、窗口恢复、

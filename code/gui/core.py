@@ -301,6 +301,34 @@ class CmdResult:
         return self.lines[0].strip() if self.lines else ''
 
 
+# 不需要目标序列号的 host 级子命令：多设备时也必须能执行，
+# 不能注入 -s（adb 对 host 命令不接受设备选择，fastboot 亦同）。
+_ADB_HOST_ONLY = frozenset((
+    'devices', 'start-server', 'kill-server', 'version', 'help',
+    'connect', 'disconnect', 'reconnect', 'pair', 'mdns', 'keygen',
+    '--version', '-h', '--help',
+))
+_FB_HOST_ONLY = frozenset(('devices', '--version', '-h', '--help'))
+
+
+def inject_serial(args, serial):
+    """给 adb / fastboot 的设备级命令注入 -s <serial>。
+
+    同一台手机同时开着 USB 调试与无线调试时，adb 会列出两条 transport，
+    任何不带 -s 的命令都会报 more than one device/emulator。
+    已有 -s 或属于 host 级子命令（devices / start-server / version ...）时原样返回。
+    """
+    args = list(args)
+    if not serial or len(args) < 2 or args[0] not in ('adb', 'fastboot'):
+        return args
+    if args[1] == '-s':
+        return args
+    host_only = _ADB_HOST_ONLY if args[0] == 'adb' else _FB_HOST_ONLY
+    if args[1] in host_only:
+        return args
+    return [args[0], '-s', serial] + args[1:]
+
+
 class Runner:
     """统一命令执行器。
 
@@ -324,6 +352,10 @@ class Runner:
         # 返回 True 表示请求取消。run() 在每个命令执行期间轮询它，
         # 因此无需每个调用点都显式传 cancel_check。
         self.cancel_check = None
+        # 目标设备序列号：由 App 在设备刷新后写入。None 表示单设备 / 未指定；
+        # 非 None 时设备级命令自动带 -s，避免多 transport 时报
+        # more than one device/emulator。
+        self.serial = None
 
     def _log(self, msg):
         if self.logger:
@@ -347,7 +379,14 @@ class Runner:
                 pass
 
     def run(self, args, timeout=60, quiet=False, cancel_check=None):
-        """执行命令（进程级串行，见 _run_lock）。"""
+        """执行命令（进程级串行，见 _run_lock）。
+
+        多设备（同一台手机 USB + 无线调试并存）时，设备级命令自动带上
+        -s <serial>；host 级子命令（devices / start-server ...）不带。
+        """
+        if isinstance(args, str):
+            args = [args]
+        args = inject_serial(args, self.serial)
         # 整个执行过程持锁，保证同一时刻只有一条命令在跑，
         # 避免并发命令互相覆盖 self._proc 造成误杀/误报取消。
         with self._run_lock:
@@ -498,6 +537,9 @@ class DeviceState:
         if self.adb and self.fastboot:
             return 'ADB 与 Fastboot 均已连接'
         if self.adb:
+            if adb_multi(self):
+                parts = ['%s(%s)' % (sn, s) for sn, s in self.adb_devices]
+                return '检测到多台 ADB 设备（请断开多余设备）：' + '、'.join(parts)
             return 'ADB 已连接'
         if self.adb_recovery:
             rec = self.recovery_targets()
@@ -515,6 +557,42 @@ class DeviceState:
         return '未检测到设备'
 
 
+# 无线调试（mDNS）在 adb devices 里的条目形如
+# adb-<序列号>-<随机串>._adb-tls-connect._tcp，与 USB 条目指向同一台手机。
+_MDNS_SUFFIX = '._adb-tls-connect._tcp'
+
+
+def pick_adb_serial(st):
+    """从 DeviceState 里挑出唯一可操作的目标序列号，挑不出返回 ''。
+
+    同一台手机同时开着 USB 调试与无线调试时，adb devices 会列出两条：
+    一条 USB 序列号、一条 adb-<序列号>-xxx._adb-tls-connect._tcp。
+    规则：USB 条目恰好一条就用它（忽略并存的无线条目）；没有 USB 条目时
+    只有一条无线条目才用；出现两台及以上真机时返回 ''，交上层提示用户，
+    避免自动选中错误的手机执行重启 / 刷写。
+    """
+    alive = [(sn, s.lower()) for sn, s in st.adb_devices
+             if s.lower() in ('device', 'recovery', 'sideload')]
+    usb = [sn for sn, _ in alive
+           if not sn.startswith('adb-') and not sn.endswith(_MDNS_SUFFIX)]
+    if len(usb) == 1:
+        return usb[0]
+    if len(usb) > 1:
+        return ''
+    return alive[0][0] if len(alive) == 1 else ''
+
+
+def adb_multi(st):
+    """是否存在多台无法自动去重的可用 ADB 设备。
+
+    同一台手机的 USB + 无线调试双条目不算多台（pick_adb_serial 能唯一去重）；
+    两台及以上真机时 pick 返回 ''，需要提示用户断开多余设备。
+    """
+    usable = [sn for sn, s in st.adb_devices
+              if s.lower() in ('device', 'recovery', 'sideload')]
+    return len(usable) > 1 and not pick_adb_serial(st)
+
+
 def start_adb_server(runner):
     """确保 adb server 正在运行，返回是否成功。
 
@@ -530,12 +608,15 @@ def start_adb_server(runner):
 def _parse_adb_devices(lines):
     """解析 adb devices 输出，返回 [(序列号, 状态)]。
 
-    跳过 "List of devices attached" 等表头行；只保留形如
-    "abcdef\tdevice" 的有效行。状态可能是 device / unauthorized /
-    offline / recovery / sideload 等。
+    跳过 "List of devices attached" 等表头行、adb server 启动提示
+    （形如 "* daemon not running; starting now at tcp:5037"），
+    只保留形如 "abcdef\tdevice" 的有效行。状态可能是
+    device / unauthorized / offline / recovery / sideload 等。
     """
     out = []
     for line in lines:
+        if line.lstrip().startswith('*'):
+            continue
         parts = line.split()
         if len(parts) >= 2 and parts[0] != 'List':
             out.append((parts[0], parts[1]))
@@ -751,6 +832,17 @@ def mqsas_present(runner, timeout=15):
     return 'miui.mqsas' in res.text
 
 
+def is_miui(runner, timeout=10):
+    """是否小米 / 红米（MIUI / HyperOS）机型：ro.miui.ui.version.name 非空。
+
+    用于区分「mqsas 服务被固件修补」与「本机根本不是小米系，压根没有该服务」，
+    避免把非 MIUI 机型的失败误报成固件已修补。命令失败（如 adb 报错）按否处理。
+    """
+    res = runner.shell('getprop ro.miui.ui.version.name',
+                       quiet=True, timeout=timeout)
+    return res.ok and bool(res.first().strip())
+
+
 # ---------------------------------------------------------------
 #  固件基线评估（状态页与 Issue 排查共用）
 # ---------------------------------------------------------------
@@ -835,6 +927,16 @@ def match_k70(desc):
     return any(marker.lower() in low for marker in K70_PRO_MARKERS)
 
 
+def _getprop_ok(runner, key, timeout=10):
+    """读单个属性；命令失败（无设备 / 未授权）返回 ''。
+
+    直接 getprop() 在 adb 失败时会把 "error: no devices/emulators found"
+    当值返回，进而被当成机型描述；这里按退出码过滤。
+    """
+    res = runner.shell('getprop ' + key, quiet=True, timeout=timeout)
+    return res.first().strip() if res.ok else ''
+
+
 def k70_adapter(runner):
     """读取设备型号，返回 (是否确定为 K70 Pro, 型号描述字符串)。"""
     keys = ('ro.product.model', 'ro.product.device',
@@ -843,11 +945,49 @@ def k70_adapter(runner):
     parts = []
     for key in keys:
         val = (props.get(key, '') if props else
-               getprop(runner, key, timeout=10)).strip()
+               _getprop_ok(runner, key)).strip()
         if val and val not in parts:
             parts.append(val)
     desc = ' / '.join(parts) or '未知机型'
     return match_k70(desc), desc
+
+
+def model_gate(is_k70, desc):
+    """机型门禁结论：'ok'（确认是红米 K70 Pro）/ 'mismatch'（确认不是）/ 'unknown'（读不到机型）。
+
+    供模式 3 的单步操作决定是否需要二次确认：读不到机型属性时同样要确认，
+    不能当作"匹配"直接放行。
+    """
+    if desc == '未知机型':
+        return 'unknown'
+    return 'ok' if is_k70 else 'mismatch'
+
+
+def model_probe(runner, timeout=15):
+    """一次探测机型与 mqsas 状态，返回 dict：is_k70 / desc / is_miui / mqsas。
+
+    供模式 3 单步防护使用：属性转储只跑一次，机型与 MIUI 判定共用同一份；
+    mqsas 状态来自 service list。无设备时 desc 为 '未知机型'、其余为 False。
+    """
+    props = getprop_map(runner, timeout=timeout)
+    keys = ('ro.product.model', 'ro.product.device',
+            'ro.product.marketname', 'ro.product.vendor.model')
+    parts = []
+    for key in keys:
+        val = (props.get(key, '') if props else
+               _getprop_ok(runner, key)).strip()
+        if val and val not in parts:
+            parts.append(val)
+    desc = ' / '.join(parts) or '未知机型'
+    miui = (props.get('ro.miui.ui.version.name', '') if props else
+            _getprop_ok(runner, 'ro.miui.ui.version.name')).strip()
+    res = runner.shell('service list', quiet=True, timeout=timeout)
+    return {
+        'is_k70': match_k70(desc),
+        'desc': desc,
+        'is_miui': bool(miui),
+        'mqsas': 'miui.mqsas' in res.text,
+    }
 
 
 def is_root(runner):
@@ -1369,10 +1509,16 @@ def _reboot_cmd(runner, target):
     普通系统：adb reboot <target> 直接生效。
     第三方 Recovery（TWRP 等）：adbd 以 root 运行，状态为 recovery，
     直接 reboot 同样可用，但偶发需要 shell 形式，故加兜底。
+    失败时把原始回显（more than one device / unauthorized / offline）
+    透出到界面：quiet=True 时回显只进会话日志，用户只看到笼统的失败。
     """
     args = ['adb', 'reboot'] + ([target] if target else [])
-    if runner.run(args, quiet=True, timeout=20).ok:
+    res = runner.run(args, quiet=True, timeout=20)
+    if res.ok:
         return True
+    emit = getattr(runner, 'emit', None)
+    if emit and res.first():
+        emit('[失败原因] %s' % res.first())
     cmd = 'reboot ' + target if target else 'reboot'
     return runner.shell(cmd, quiet=True, timeout=20).ok
 
@@ -1452,6 +1598,73 @@ def edl_verdict(runner, ctl=None, offline_timeout=EDL_OFFLINE_TIMEOUT,
         if runner.run(['adb', 'get-state'], quiet=True, timeout=5).ok:
             return EDL_IGNORED
     return EDL_OFFLINE
+
+
+# ---------------------------------------------------------------
+#  Fastboot 去向判定
+# ---------------------------------------------------------------
+# 超时取 20 秒：实测 adb reboot bootloader 到 fastboot devices 可见约 3~8 秒，
+# 20 秒覆盖慢速 USB / 首次驱动加载的余量，又不让用户干等太久。
+# 界面可调（模式 11 →「Fastboot 去向判定超时」），持久化在 ui-state.json，
+# 取值夹在 MIN / MAX 之间；非法值由 clamp_fastboot_timeout 回落默认。
+FASTBOOT_WAIT_TIMEOUT = 20
+FASTBOOT_TIMEOUT_MIN = 5
+FASTBOOT_TIMEOUT_MAX = 60
+# 下发后至少等这么久才采信 adb get-state 的"仍在线"：刚下发时 adbd 尚未退出，
+# 立刻探测会误判成"回了系统"。超过该宽限期仍在线才判定指令被忽略。
+FASTBOOT_ADB_GRACE = 3
+FASTBOOT_ENTERED = 'entered'
+FASTBOOT_BACK_TO_ADB = 'back-to-adb'
+FASTBOOT_NOT_ENTERED = 'not-entered'
+FASTBOOT_CANCELLED = 'cancelled'
+
+
+def clamp_fastboot_timeout(value):
+    """校验可调的 Fastboot 判定超时（秒）：非法值回落默认，越界夹到边界。"""
+    try:
+        n = int(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return FASTBOOT_WAIT_TIMEOUT
+    return max(FASTBOOT_TIMEOUT_MIN, min(FASTBOOT_TIMEOUT_MAX, n))
+
+
+def fastboot_serial_present(runner, timeout=5):
+    """当前是否有 fastboot / fastbootd 设备在线，返回其序列号或 ''。"""
+    res = runner.run(['fastboot', 'devices'], quiet=True, timeout=timeout)
+    for line in res.lines:
+        parts = line.split()
+        if len(parts) >= 2 and parts[1].lower() in ('fastboot', 'fastbootd'):
+            return parts[0]
+    return ''
+
+
+def fastboot_verdict(runner, ctl=None, timeout=FASTBOOT_WAIT_TIMEOUT,
+                     interval=1, grace=FASTBOOT_ADB_GRACE, sleep=None):
+    """adb reboot bootloader 下发后确认设备是否真的进了 Fastboot。
+
+    adb reboot 返回 0 只代表 adbd 接受了指令：部分机型会忽略并重启回系统，
+    设备立即断链时 adb 也可能返回 error: closed。故下发后轮询确认：
+      · 探测到 fastboot 设备 → 立即 FASTBOOT_ENTERED
+      · 超过 grace 秒后 adb get-state 又成功 → 立即 FASTBOOT_BACK_TO_ADB
+        （设备回了系统，不必等满 timeout）
+      · 超时仍未探测到 → 按 adb 是否在线区分 FASTBOOT_BACK_TO_ADB /
+        FASTBOOT_NOT_ENTERED（驱动 / 线缆 / 仍在重启）
+    sleep 取可中断等待，用户取消时返回 FASTBOOT_CANCELLED。
+    """
+    sleep = sleep or sleep_cancellable
+    waited = 0
+    while waited < timeout:
+        if sleep(ctl, interval):
+            return FASTBOOT_CANCELLED
+        waited += interval
+        if fastboot_serial_present(runner):
+            return FASTBOOT_ENTERED
+        if waited >= grace and runner.run(['adb', 'get-state'],
+                                          quiet=True, timeout=5).ok:
+            return FASTBOOT_BACK_TO_ADB
+    if runner.run(['adb', 'get-state'], quiet=True, timeout=5).ok:
+        return FASTBOOT_BACK_TO_ADB
+    return FASTBOOT_NOT_ENTERED
 
 
 # ---------------------------------------------------------------

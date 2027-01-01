@@ -2,7 +2,7 @@
 """模式11：重启控制（软重启 / 完整重启 / Recovery / Fastboot / EDL / 关机）"""
 
 import tkinter as tk
-from tkinter import messagebox
+from tkinter import messagebox, ttk
 
 import core
 import main as ui
@@ -16,6 +16,20 @@ EDL_VERDICT_TEXT = {
         '[提示] 设备已离线，大概率已进入 9008；若未进入，请长按电源键 10~15 秒重启。',
     core.EDL_STILL_ONLINE:
         '[提示] 指令下发后设备仍在线，EDL 未生效，请确认当前处于系统 / ADB 模式。',
+}
+
+# Fastboot 去向判定：adb reboot bootloader 返回 0 不代表真进了 fastboot
+FASTBOOT_VERDICT_TEXT = {
+    core.FASTBOOT_ENTERED:
+        '[成功] 已确认进入 Fastboot（fastboot devices 可见），可到「模式 3」继续。',
+    core.FASTBOOT_BACK_TO_ADB:
+        '[提示] 设备已以 ADB 身份回到系统：bootloader 指令被忽略或已重启回系统，'
+        '请确认设备支持该指令且未被策略限制。',
+    core.FASTBOOT_NOT_ENTERED:
+        '[提示] 未检测到 Fastboot 设备：可能是 fastboot 驱动未安装、线缆仅充电，'
+        '或设备仍在重启过程中；请稍候到「模式 3」手动确认。',
+    core.FASTBOOT_CANCELLED:
+        '[已取消] 已停止等待 Fastboot 判定。',
 }
 
 
@@ -69,6 +83,42 @@ class RebootFrame(tk.Frame):
                                  '关机后需手动按电源键开机。',
                    '关闭手机', self.poweroff, ui.C_MUTED, 2, 0)
 
+        # Fastboot 去向判定超时：界面可调，持久化到 ui-state.json
+        opt = tk.Frame(inner, bg=ui.C_PANEL)
+        opt.pack(fill='x', pady=(4, 0))
+        tk.Label(opt, text='Fastboot 去向判定超时（秒）：', bg=ui.C_PANEL,
+                 fg=ui.C_MUTED, font=ui.FONT_SMALL).pack(side='left')
+        self._timeout_var = tk.StringVar(master=self,
+                                         value=str(self._get_timeout()))
+        self._spin_timeout = ttk.Spinbox(
+            opt, from_=core.FASTBOOT_TIMEOUT_MIN, to=core.FASTBOOT_TIMEOUT_MAX,
+            width=4, textvariable=self._timeout_var,
+            command=self._commit_timeout)
+        self._spin_timeout.pack(side='left', padx=(4, 6))
+        self._spin_timeout.bind('<FocusOut>', self._commit_timeout)
+        self._spin_timeout.bind('<Return>', self._commit_timeout)
+        tk.Label(opt,
+                 text='（%d~%d，仅影响「进入 Fastboot」下发后确认去向的等待时间）'
+                      % (core.FASTBOOT_TIMEOUT_MIN, core.FASTBOOT_TIMEOUT_MAX),
+                 bg=ui.C_PANEL, fg=ui.C_MUTED,
+                 font=ui.FONT_SMALL).pack(side='left')
+
+    def _get_timeout(self):
+        """当前生效的 Fastboot 判定超时（秒）。"""
+        return getattr(self.app, 'fastboot_timeout', core.FASTBOOT_WAIT_TIMEOUT)
+
+    def _commit_timeout(self, _event=None):
+        """把输入框里的超时写回 App 并持久化；非法输入回落为当前有效值。"""
+        try:
+            raw = self._timeout_var.get()
+        except tk.TclError:
+            return
+        n = self.app.set_fastboot_timeout(raw)
+        try:
+            self._timeout_var.set(str(n))
+        except tk.TclError:
+            pass
+
     def _card(self, parent, title, desc, btn, cmd, color, row, col):
         """构建一个重启选项卡片。"""
         card, body = ui.card(parent, accent=color)
@@ -87,31 +137,58 @@ class RebootFrame(tk.Frame):
 
         探测（adb get-state + 必要时一次轻量完整检测）最长会阻塞十几秒，
         放在主线程会让窗口假死；这里改为后台任务，点击后界面立即可响应。
-        on_ready 只在设备确实可用时执行。
+        on_ready 只在设备确实可用、且目标序列号唯一时执行。
         """
         def job(_ctl):
             r = self.app.runner
             if r.run(['adb', 'get-state'], quiet=True, timeout=5).ok:
-                return None, True
+                return None, False, ''
             st = core.detect_devices(r, timeout=6)
+            target = core.pick_adb_serial(st)
             # Recovery 下用一次 shell id 代替完整 is_root，避免额外 su 往返。
             recovery_root = False
-            if st.adb_recovery and not st.adb:
+            if target and st.adb_recovery and not st.adb:
+                r.serial = target
                 recovery_root = 'uid=0' in r.shell('id', quiet=True, timeout=6).text
-            return st, recovery_root
+            return st, recovery_root, target
 
         def done(result):
-            st, recovery_root = result
+            st, recovery_root, target = result
             if st is None:
                 on_ready()
                 return
             self.app.device = st
-            if st.adb or (st.adb_recovery and recovery_root):
+            if target:
+                self.app.runner.serial = target
+
+            # 1) 就绪且目标唯一：放行
+            if target and (st.adb or (st.adb_recovery and recovery_root)):
                 if st.adb_recovery and not st.adb:
                     rec = '、'.join('%s(%s)' % (sn, s) for sn, s in st.recovery_targets())
                     self.app.log_out('[提示] 设备处于 Recovery 模式：%s' % rec)
                 on_ready()
                 return
+
+            # 2) 设备已处于 Fastboot：无需再次重启
+            if st.fastboot and not st.adb_usable:
+                messagebox.showinfo(
+                    '设备已在 Fastboot 模式',
+                    '设备当前已处于 Fastboot（bootloader）模式：%s\n\n'
+                    '无需再次重启，可直接到「模式 3」继续操作；\n'
+                    '若要回到系统，可执行「完整重启」或在手机上长按电源键。'
+                    % '、'.join(st.fastboot_devices))
+                return
+
+            # 3) 多台可用设备且无法确定唯一目标（同一台手机的无线条目已在 pick 中去重）
+            if st.adb_usable and not target:
+                states = '、'.join('%s(%s)' % (sn, s) for sn, s in st.adb_devices)
+                messagebox.showwarning(
+                    '检测到多台设备',
+                    '检测到多台可用的 ADB 设备，无法确定要操作哪一台：\n%s\n\n'
+                    '请断开多余的设备，或关闭手机的「无线调试」后重试。' % states)
+                return
+
+            # 4) Recovery 下无可用 shell（官方 Recovery）
             if st.adb_recovery:
                 rec = '、'.join('%s(%s)' % (sn, s) for sn, s in st.recovery_targets())
                 messagebox.showwarning(
@@ -122,6 +199,8 @@ class RebootFrame(tk.Frame):
                     '（若是 TWRP 等第三方 Recovery，应可直接操作；\n'
                     '此提示出现说明当前 Recovery 未提供 shell 权限。）' % rec)
                 return
+
+            # 5) 有设备但未授权 / 离线
             if st.adb_devices:
                 states = '、'.join('%s(%s)' % (sn, s) for sn, s in st.adb_devices)
                 messagebox.showwarning(
@@ -129,6 +208,7 @@ class RebootFrame(tk.Frame):
                     '已检测到设备但尚未就绪：%s\n\n'
                     '请在手机上点击「允许 USB 调试」后重试。' % states)
                 return
+
             messagebox.showwarning('未连接设备',
                                    '未检测到 ADB 设备。\n请连接手机、开启 USB 调试并授权后重试。')
 
@@ -218,7 +298,8 @@ class RebootFrame(tk.Frame):
             '即将重启进入 Fastboot（bootloader）模式。\n\n'
             '进入后可用模式 3 做参数提权。\n是否继续？',
             core.reboot_bootloader, '正在重启到 Fastboot...', 'Fastboot 指令已下发',
-            '手机将重启进入 Fastboot，可用「fastboot devices」确认。')
+            '手机将重启进入 Fastboot，可用「fastboot devices」确认。',
+            check='fastboot')
 
     def edl(self):
         self._simple(
@@ -228,7 +309,7 @@ class RebootFrame(tk.Frame):
             '部分机型 / 固件会忽略此指令。\n是否继续？',
             core.reboot_edl, '正在重启到 EDL...', 'EDL 指令已下发',
             '手机将进入 9008 模式，此时本工具不再识别设备，如需刷写请使用专用工具。',
-            check_edl=True)
+            check='edl')
 
     def poweroff(self):
         self._simple(
@@ -238,14 +319,16 @@ class RebootFrame(tk.Frame):
             core.power_off, '正在关机...', '关机指令已下发',
             '手机正在关机，稍后需手动开机。')
 
-    def _simple(self, title, ask, fn, busy, done_text, tail, check_edl=False):
-        """共通的重启操作流程：后台检查连接 → 确认 → 执行。"""
+    def _simple(self, title, ask, fn, busy, done_text, tail, check=None):
+        """共通的重启操作流程：后台检查连接 → 确认 → 执行。
+
+        check 指定下发后的去向判定：'edl' / 'fastboot'，None 表示不判定。
+        """
         self._preflight(
             lambda: self._simple_flow(title, ask, fn, busy, done_text, tail,
-                                      check_edl))
+                                      check))
 
-    def _simple_flow(self, title, ask, fn, busy, done_text, tail,
-                     check_edl=False):
+    def _simple_flow(self, title, ask, fn, busy, done_text, tail, check=None):
         if not self._confirm(title, ask):
             return
 
@@ -255,12 +338,19 @@ class RebootFrame(tk.Frame):
             if fn(app.runner):
                 app.log_out('[成功] %s' % done_text)
                 app.log_out(tail)
-                if check_edl:
+                if check == 'edl':
                     verdict = core.edl_verdict(app.runner, ctl)
                     if verdict in EDL_VERDICT_TEXT:
                         app.log_out(EDL_VERDICT_TEXT[verdict])
                         if verdict == core.EDL_IGNORED:
                             app.log_out('       EDL 需专用工具与授权，本工具不会再识别设备。')
+                elif check == 'fastboot':
+                    timeout = getattr(app, 'fastboot_timeout',
+                                      core.FASTBOOT_WAIT_TIMEOUT)
+                    verdict = core.fastboot_verdict(app.runner, ctl,
+                                                    timeout=timeout)
+                    if verdict in FASTBOOT_VERDICT_TEXT:
+                        app.log_out(FASTBOOT_VERDICT_TEXT[verdict])
                 return True
             app.log_out('[失败] 指令下发失败，请确认设备已连接且处于 ADB 模式。')
             return False

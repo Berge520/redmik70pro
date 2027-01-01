@@ -198,6 +198,7 @@ Fastboot: 下发 androidboot.selinux=permissive（临时，不写入分区）
 | 卡在 MIUI Logo | 强制重启（电源 + 音量上）；可用 `fastboot reboot` 恢复 |
 | 模式 11 点「进入 EDL」后手机只是重启 | **正常现象**：`adb reboot edl` 返回 0 只表示指令被接受，bootloader 已锁或未获 EDL 授权的机型会忽略它（红米 K70 Pro 实测）；日志会写「本机忽略了 EDL 指令」 |
 | 模式 11 点「进入 Recovery」后进了系统 | 部分固件会忽略 `recovery` 目标（A/B 且无独立 recovery 分区）；真进了 Recovery 时 `adb devices` 只显示 `sideload`、没有 shell，需按手机菜单或 `adb reboot` 退出 |
+| 模式 11 点「进入 Fastboot」后提示「未检测到 Fastboot 设备」 | 去向判定默认最多等 20 秒（可在模式 11 底部「Fastboot 去向判定超时」调整 5~60 秒，保存于 `ui-state.json`）；若手机屏幕已显示 FASTBOOT，多为 fastboot 驱动未安装或线缆仅充电，可到模式 3 手动确认 |
 | 银行 / 支付 App 无法使用 | 临时 Root 后该类应用通常会检测并拦截，属预期行为 |
 | 重启后失效 | **正常现象**——本次为临时 Root，重启即还原 |
 | 刷了修改系统分区模块 | 可能**变砖**：请通过 fastboot 刷回官方完整固件救砖 |

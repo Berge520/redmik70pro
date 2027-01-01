@@ -163,6 +163,16 @@ class AdbParseTest(unittest.TestCase):
         self.assertEqual(core._parse_adb_devices(lines),
                          [('a234db9', 'device'), ('xyz', 'unauthorized')])
 
+    def test_daemon_banner_is_skipped(self):
+        # adb server 首次启动时会把 * daemon ... 混进输出，不能当成设备条目，
+        # 否则"未连接设备"会被误报成"检测到设备但未就绪：*(daemon)"。
+        lines = ['* daemon not running; starting now at tcp:5037',
+                 '* daemon started successfully',
+                 'List of devices attached',
+                 'a234db9\tdevice']
+        self.assertEqual(core._parse_adb_devices(lines),
+                         [('a234db9', 'device')])
+
     def test_describe_states(self):
         connected = core.DeviceState()
         connected.adb = True
@@ -546,6 +556,300 @@ class LoggerTest(unittest.TestCase):
             with open(log.path, encoding='utf-8') as handle:
                 self.assertIn('hello', handle.read())
             log.close()  # 重复关闭应安全
+
+
+class InjectSerialTest(unittest.TestCase):
+    """多设备（同一台手机 USB + 无线调试并存）时必须带 -s 才能命中目标。"""
+
+    def test_device_command_gets_serial(self):
+        self.assertEqual(
+            core.inject_serial(['adb', 'shell', 'getprop'], 'a234db9'),
+            ['adb', '-s', 'a234db9', 'shell', 'getprop'])
+        self.assertEqual(
+            core.inject_serial(['adb', 'reboot', 'bootloader'], 'a234db9'),
+            ['adb', '-s', 'a234db9', 'reboot', 'bootloader'])
+        self.assertEqual(
+            core.inject_serial(['fastboot', 'getvar', 'product'], 'a234db9'),
+            ['fastboot', '-s', 'a234db9', 'getvar', 'product'])
+
+    def test_host_commands_untouched(self):
+        for args in (['adb', 'devices'], ['adb', 'start-server'],
+                     ['adb', 'version'], ['adb', 'connect', '1.2.3.4:5555'],
+                     ['fastboot', 'devices'], ['fastboot', '--version']):
+            self.assertEqual(core.inject_serial(args, 'a234db9'), args)
+
+    def test_existing_serial_or_empty_untouched(self):
+        self.assertEqual(
+            core.inject_serial(['adb', '-s', 'x', 'shell', 'id'], 'y'),
+            ['adb', '-s', 'x', 'shell', 'id'])
+        self.assertEqual(core.inject_serial(['adb', 'shell', 'id'], ''),
+                         ['adb', 'shell', 'id'])
+        self.assertEqual(core.inject_serial(['adb', 'shell', 'id'], None),
+                         ['adb', 'shell', 'id'])
+        self.assertEqual(core.inject_serial(['adb'], 'x'), ['adb'])
+
+    def test_runner_run_injects_serial(self):
+        r = core.Runner()
+        r.serial = 'abc'
+        seen = []
+        r._run_once = lambda args, timeout, quiet, cancel_check: (
+            seen.append(args) or core.CmdResult(0, []))
+        r.run(['adb', 'shell', 'id'])
+        r.run(['adb', 'devices'])
+        self.assertEqual(seen[0], ['adb', '-s', 'abc', 'shell', 'id'])
+        self.assertEqual(seen[1], ['adb', 'devices'])
+
+
+class PickAdbSerialTest(unittest.TestCase):
+    def _st(self, devices):
+        st = core.DeviceState()
+        st.adb_devices = list(devices)
+        return st
+
+    def test_same_phone_usb_and_wireless_prefers_usb(self):
+        st = self._st([('a234db9', 'device'),
+                       ('adb-a234db9-Ui3n8o._adb-tls-connect._tcp', 'device')])
+        self.assertEqual(core.pick_adb_serial(st), 'a234db9')
+
+    def test_only_wireless_entry_used_when_unique(self):
+        st = self._st([('adb-a234db9-Ui3n8o._adb-tls-connect._tcp', 'device')])
+        self.assertEqual(core.pick_adb_serial(st),
+                         'adb-a234db9-Ui3n8o._adb-tls-connect._tcp')
+
+    def test_two_physical_phones_returns_empty(self):
+        st = self._st([('a234db9', 'device'), ('b999xyz', 'device')])
+        self.assertEqual(core.pick_adb_serial(st), '')
+
+    def test_unauthorized_ignored(self):
+        st = self._st([('a234db9', 'unauthorized')])
+        self.assertEqual(core.pick_adb_serial(st), '')
+
+    def test_recovery_state_accepted(self):
+        st = self._st([('a234db9', 'recovery')])
+        self.assertEqual(core.pick_adb_serial(st), 'a234db9')
+
+
+class AdbMultiTest(unittest.TestCase):
+    """多台真机（无法自动去重）要给出明确提示，而不是静默放行。"""
+
+    def _st(self, devices):
+        st = core.DeviceState()
+        st.adb_devices = list(devices)
+        st.adb = any(s == 'device' for _, s in st.adb_devices)
+        return st
+
+    def test_same_phone_usb_and_wireless_is_not_multi(self):
+        st = self._st([('a234db9', 'device'),
+                       ('adb-a234db9-Ui3n8o._adb-tls-connect._tcp', 'device')])
+        self.assertFalse(core.adb_multi(st))
+        self.assertEqual(st.describe(), 'ADB 已连接')
+
+    def test_two_physical_phones_is_multi(self):
+        st = self._st([('a234db9', 'device'), ('b999xyz', 'device')])
+        self.assertTrue(core.adb_multi(st))
+        self.assertIn('多台', st.describe())
+        self.assertIn('a234db9', st.describe())
+
+    def test_single_device_not_multi(self):
+        st = self._st([('a234db9', 'device')])
+        self.assertFalse(core.adb_multi(st))
+
+    def test_unauthorized_plus_device_not_multi(self):
+        st = self._st([('a234db9', 'device'), ('b999xyz', 'unauthorized')])
+        self.assertFalse(core.adb_multi(st))
+
+
+class _FastbootSeqRunner(FakeRunner):
+    """按顺序返回 fastboot devices 的结果，其余命令走 routes。"""
+
+    def __init__(self, fb_results, routes=None):
+        super().__init__(routes=routes)
+        self.fb_results = list(fb_results)
+
+    def run(self, args, **kwargs):
+        self.calls.append(list(args))
+        if args[:2] == ['fastboot', 'devices']:
+            return (self.fb_results.pop(0) if self.fb_results
+                    else core.CmdResult(0, []))
+        return self._result(' '.join(args))
+
+
+class FastbootVerdictTest(unittest.TestCase):
+    """adb reboot bootloader 返回 0 不代表真进了 fastboot，下发后要确认去向。"""
+
+    def _verdict(self, routes, timeout=3, sleep=None):
+        runner = FakeRunner(routes=routes)
+        return core.fastboot_verdict(runner, timeout=timeout, interval=1,
+                                     sleep=sleep or (lambda _ctl, _s: False))
+
+    def test_entered(self):
+        routes = {'fastboot devices': (0, ['a234db9\tfastboot'])}
+        self.assertEqual(self._verdict(routes), core.FASTBOOT_ENTERED)
+
+    def test_back_to_adb(self):
+        routes = {'fastboot devices': (0, []),
+                  'adb get-state': (0, ['device'])}
+        self.assertEqual(self._verdict(routes), core.FASTBOOT_BACK_TO_ADB)
+
+    def test_not_entered(self):
+        routes = {'fastboot devices': (0, []),
+                  'adb get-state': (1, ['error: no devices/emulators found'])}
+        self.assertEqual(self._verdict(routes), core.FASTBOOT_NOT_ENTERED)
+
+    def test_cancelled(self):
+        routes = {'fastboot devices': (0, [])}
+        self.assertEqual(
+            self._verdict(routes, sleep=lambda _ctl, _s: True),
+            core.FASTBOOT_CANCELLED)
+
+    def test_entered_after_retries_without_adb_probe(self):
+        # grace 宽限期内不探测 adb，避免 adbd 尚未退出时误判"回了系统"
+        runner = _FastbootSeqRunner(
+            [core.CmdResult(0, []), core.CmdResult(0, []),
+             core.CmdResult(0, ['a234db9\tfastboot'])],
+            routes={'adb get-state': (0, ['device'])})
+        verdict = core.fastboot_verdict(runner, timeout=20, interval=1,
+                                        sleep=lambda _ctl, _s: False)
+        self.assertEqual(verdict, core.FASTBOOT_ENTERED)
+        self.assertEqual(runner.count('adb get-state'), 0)
+
+    def test_early_back_to_adb_does_not_wait_full_timeout(self):
+        # 设备回到系统后应在 grace 到期即返回，不必等满 20 秒
+        runner = _FastbootSeqRunner(
+            [core.CmdResult(0, [])] * 30,
+            routes={'adb get-state': (0, ['device'])})
+        verdict = core.fastboot_verdict(runner, timeout=20, interval=1,
+                                        sleep=lambda _ctl, _s: False)
+        self.assertEqual(verdict, core.FASTBOOT_BACK_TO_ADB)
+        self.assertLessEqual(runner.count('fastboot devices'),
+                             core.FASTBOOT_ADB_GRACE)
+
+    def test_timeout_is_short_enough(self):
+        self.assertLessEqual(core.FASTBOOT_WAIT_TIMEOUT, 20)
+
+    def test_timeout_constants_in_range(self):
+        self.assertLessEqual(core.FASTBOOT_TIMEOUT_MIN,
+                             core.FASTBOOT_WAIT_TIMEOUT)
+        self.assertLessEqual(core.FASTBOOT_WAIT_TIMEOUT,
+                             core.FASTBOOT_TIMEOUT_MAX)
+
+
+class ClampFastbootTimeoutTest(unittest.TestCase):
+    """界面可调超时：非法值回落默认，越界夹到 MIN/MAX。"""
+
+    def test_invalid_falls_back_to_default(self):
+        for bad in (None, '', 'abc', [], float('nan'), float('inf')):
+            self.assertEqual(core.clamp_fastboot_timeout(bad),
+                             core.FASTBOOT_WAIT_TIMEOUT)
+
+    def test_string_and_float_accepted(self):
+        self.assertEqual(core.clamp_fastboot_timeout('30'), 30)
+        self.assertEqual(core.clamp_fastboot_timeout('20.0'), 20)
+        self.assertEqual(core.clamp_fastboot_timeout(25.9), 25)
+
+    def test_out_of_range_is_clamped(self):
+        self.assertEqual(core.clamp_fastboot_timeout(3),
+                         core.FASTBOOT_TIMEOUT_MIN)
+        self.assertEqual(core.clamp_fastboot_timeout(999),
+                         core.FASTBOOT_TIMEOUT_MAX)
+
+    def test_ui_state_roundtrip_keeps_other_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            core.save_ui_state({'geometry': '1080x720+0+0', 'mode': 'reboot',
+                                'fastboot_timeout': 30}, directory=tmp)
+            data = core.load_ui_state(directory=tmp)
+            self.assertEqual(data['fastboot_timeout'], 30)
+            self.assertEqual(data['mode'], 'reboot')
+            self.assertEqual(data['geometry'], '1080x720+0+0')
+
+
+class RebootFailEmitTest(unittest.TestCase):
+    def test_reason_emitted_to_ui(self):
+        runner = FakeRunner(code=1,
+                            lines=['error: more than one device/emulator'])
+        runner.emitted = []
+        runner.emit = runner.emitted.append
+        self.assertFalse(core.reboot_bootloader(runner))
+        self.assertIn('[失败原因] error: more than one device/emulator',
+                      runner.emitted)
+
+
+class IsMiuiTest(unittest.TestCase):
+    """旧版流程步骤 6 要区分「已修补」与「根本不是小米系」。"""
+
+    def test_miui_build_detected(self):
+        runner = FakeRunner(routes={
+            'getprop ro.miui.ui.version.name': (0, ['OS3.0.304.0.WMRCNXM'])})
+        self.assertTrue(core.is_miui(runner))
+
+    def test_empty_prop_is_not_miui(self):
+        runner = FakeRunner(routes={
+            'getprop ro.miui.ui.version.name': (0, [''])})
+        self.assertFalse(core.is_miui(runner))
+
+    def test_command_failure_is_not_miui(self):
+        runner = FakeRunner(code=1, lines=['error: no devices/emulators found'])
+        self.assertFalse(core.is_miui(runner))
+
+
+class ModelGateTest(unittest.TestCase):
+    """读不到机型（未知机型）不能当作匹配放行。"""
+
+    def test_confirmed_k70_is_ok(self):
+        self.assertEqual(core.model_gate(True, '23117RK66C / manet / Redmi K70 Pro'),
+                         'ok')
+
+    def test_confirmed_other_is_mismatch(self):
+        self.assertEqual(core.model_gate(False, '23117RK66C / manet'), 'mismatch')
+
+    def test_unknown_model_needs_confirm(self):
+        self.assertEqual(core.model_gate(False, '未知机型'), 'unknown')
+        self.assertEqual(core.model_gate(True, '未知机型'), 'unknown')
+
+
+class ModelProbeTest(unittest.TestCase):
+    """一次探测拿全机型 / MIUI / mqsas，无设备时不能被错误文本带偏。"""
+
+    def test_k70_with_mqsas(self):
+        dump = ['[ro.product.model]: [23117RK66C]',
+                '[ro.product.device]: [manet]',
+                '[ro.miui.ui.version.name]: [OS3.0.304.0.WMRCNXM]']
+        runner = FakeRunner(routes={
+            'service list': (0, ['miui.mqsas.IMQSNative']),
+            'getprop': (0, dump),
+        })
+        probe = core.model_probe(runner)
+        self.assertTrue(probe['is_k70'])
+        self.assertIn('manet', probe['desc'])
+        self.assertTrue(probe['is_miui'])
+        self.assertTrue(probe['mqsas'])
+
+    def test_non_miui_without_mqsas(self):
+        dump = ['[ro.product.model]: [Pixel 9]',
+                '[ro.product.device]: [tokay]']
+        runner = FakeRunner(routes={
+            'service list': (0, ['android.service.foo']),
+            'getprop': (0, dump),
+        })
+        probe = core.model_probe(runner)
+        self.assertFalse(probe['is_k70'])
+        self.assertEqual(probe['desc'], 'Pixel 9 / tokay')
+        self.assertFalse(probe['is_miui'])
+        self.assertFalse(probe['mqsas'])
+
+    def test_no_device_is_unknown(self):
+        runner = FakeRunner(code=1, lines=['error: no devices/emulators found'])
+        probe = core.model_probe(runner)
+        self.assertEqual(probe['desc'], '未知机型')
+        self.assertFalse(probe['is_k70'])
+        self.assertFalse(probe['is_miui'])
+        self.assertFalse(probe['mqsas'])
+
+    def test_k70_adapter_no_device_is_unknown(self):
+        runner = FakeRunner(code=1, lines=['error: no devices/emulators found'])
+        matched, desc = core.k70_adapter(runner)
+        self.assertFalse(matched)
+        self.assertEqual(desc, '未知机型')
 
 
 if __name__ == '__main__':
