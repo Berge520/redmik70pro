@@ -4,12 +4,13 @@
 
 ---
 
-## Unreleased
+## v0.0.6
 
 本轮聚焦多设备与机型安全：修复同一台手机 USB + 无线调试并存时 adb 报
 `more than one device/emulator` 导致重启 / 操作全部失败的问题；为模式 11
 「进入 Fastboot」补上去向判定与可调超时；为模式 3 旧版 KernelSU 流程补机型标注
-与单步二次确认；同步 README 说明。单测增至 178 例。
+与单步二次确认；修复 `su -c` 复合命令被设备端 shell 拆坏与安全模式标记检查权限不足；
+同步 README 说明。单测增至 181 例。
 
 ### 修复
 
@@ -35,6 +36,10 @@
 - **安全模式标记检查权限不足**：`check_marker` / 写入验证 / 退出检查用 `shell` 用户
   执行 `test -f /data/adb/...`，而 `/data/adb` 为 root 700，恒判「不存在」；
   现改用 `su` 执行，与写入 / 删除保持同一权限。
+- **安全模式检查未 Root 时误报「不存在」**：`check_marker` 先确认 Root，未获取时
+  明确提示「需要 Root 才能检查」并给出提权引导，不再显示「标记不存在」。
+- **Fastboot / EDL 判定后刷新延迟**：去向判定完成（`FASTBOOT_ENTERED` 等）后
+  立即 `refresh_devices()`，不再等 `_refresh_after` 的固定 2.5 秒；取消时仍延迟刷新。
 
 ### 新增
 

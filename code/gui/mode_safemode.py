@@ -88,6 +88,10 @@ class SafeModeFrame(tk.Frame):
 
         def job(_ctl):
             r = self.app.runner
+            # /data/adb 是 root 700，没有 Root 时 su 会失败，与"标记不存在"
+            # 无法区分；先确认 Root，拿不到就明确提示而不是显示「不存在」。
+            if not core.is_root(r):
+                return None
             found = []
             for path in SAFE_MARKERS:
                 if r.su('test -f ' + path, quiet=True, timeout=15).ok:
@@ -98,6 +102,11 @@ class SafeModeFrame(tk.Frame):
             if not ui.widget_alive(self.lbl_marker):
                 return
             if found is None:
+                self.lbl_marker.configure(text='安全模式标记：需要 Root 才能检查',
+                                          fg=ui.C_MUTED)
+                self.lbl_hint.configure(
+                    text='当前未获取 Root，无法读取 /data/adb 下的标记文件。\n'
+                         '请先执行模式 2 或模式 3 提权后重试。')
                 return
             if found:
                 self.lbl_marker.configure(text='安全模式标记：已存在', fg=ui.C_WARN)

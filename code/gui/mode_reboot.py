@@ -338,6 +338,7 @@ class RebootFrame(tk.Frame):
             if fn(app.runner):
                 app.log_out('[成功] %s' % done_text)
                 app.log_out(tail)
+                verdict = None
                 if check == 'edl':
                     verdict = core.edl_verdict(app.runner, ctl)
                     if verdict in EDL_VERDICT_TEXT:
@@ -351,12 +352,19 @@ class RebootFrame(tk.Frame):
                                                     timeout=timeout)
                     if verdict in FASTBOOT_VERDICT_TEXT:
                         app.log_out(FASTBOOT_VERDICT_TEXT[verdict])
-                return True
+                return True, verdict
             app.log_out('[失败] 指令下发失败，请确认设备已连接且处于 ADB 模式。')
-            return False
+            return False, None
 
-        def done(_ok):
-            # 重启 / 关机后连接状态必然变化，刷新一次让指示灯同步。
-            self._refresh_after()
+        def done(result):
+            ok, verdict = result if isinstance(result, tuple) else (result, None)
+            cancelled = verdict in (core.EDL_CANCELLED, core.FASTBOOT_CANCELLED)
+            if ok and verdict and not cancelled:
+                # 去向判定已完成（EDL / Fastboot），设备状态已稳定，立即刷新指示灯，
+                # 不必再等 _refresh_after 的固定延迟。
+                self.app.refresh_devices()
+            else:
+                # 重启 / 关机后连接状态必然变化，延迟刷新一次让指示灯同步。
+                self._refresh_after()
 
         self.app.run_task(job, on_done=done, busy_text=busy, done_text=done_text)
